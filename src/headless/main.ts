@@ -55,8 +55,9 @@ import { TUNNEL_ID_PATTERN } from '../main/tunnel/index.js';
 const help = `Chat On Steroids — Node daemon (Linux)
   init --tunnel-id ID [--folder PATH] [--keep-urls]  create a new profile for an OpenAI tunnel
   init --manual [--folder PATH] [--keep-urls]       use your own supported tunnel
-  key                                read the restricted OpenAI API key from stdin
+  key [--provider openai|openrouter|custom]   read a provider key from stdin
   approve PATH                       approve a local folder (daemon stopped)
+  check                              validate profile and required credential (daemon stopped)
   serve [--bridge-only]              run in foreground, no Electron
   --profile PATH                     select a separate private Node profile
   --show-url                         show private connector URL in your own terminal
@@ -214,19 +215,21 @@ async function main(): Promise<void> {
   const { values, positionals } = parseArgs({ allowPositionals: true, options: {
     help: { type: 'boolean' }, profile: { type: 'string' }, 'tunnel-id': { type: 'string' },
     manual: { type: 'boolean' }, folder: { type: 'string' }, 'keep-urls': { type: 'boolean' }, 'bridge-only': { type: 'boolean' },
-    'show-url': { type: 'boolean' }
+    'show-url': { type: 'boolean' }, provider: { type: 'string' }
   } });
   const [command, argument, ...extra] = positionals;
   if (values.help || !command) { console.log(help); return; }
   assertLinux();
   process.umask(0o077);
-  if (!['init', 'key', 'approve', 'serve'].includes(command) || extra.length || (command === 'approve' ? !argument : !!argument))
+  if (!['init', 'key', 'approve', 'check', 'serve'].includes(command) || extra.length || (command === 'approve' ? !argument : !!argument))
     throw new Error('Invalid command; use --help');
   if (command === 'init' && (Boolean(values.manual) === Boolean(values['tunnel-id']) ||
       (values['tunnel-id'] && !TUNNEL_ID_PATTERN.test(values['tunnel-id']))))
     throw new Error('Choose exactly one: --manual or a valid --tunnel-id.');
   if (command !== 'init' && (values.manual || values['tunnel-id'] || values.folder || values['keep-urls'])) throw new Error('Setup flags require init');
   if (command !== 'serve' && (values['bridge-only'] || values['show-url'])) throw new Error('Runtime flags require serve');
+  if (values.provider && (command !== 'key' || !['openai', 'openrouter', 'custom'].includes(values.provider)))
+    throw new Error('Use --provider openai, openrouter or custom only with the key command.');
   const requested = values.profile ?? defaultProfile();
   if (command === 'init' && !values.profile) await mkdir(resolve(requested, '..'), { recursive: true, mode: 0o700 });
   const owned = await acquireProfile(requested, command === 'init');
@@ -256,8 +259,10 @@ async function main(): Promise<void> {
       if (values.folder) await approveFolder(resolve(values.folder));
       console.log(`Node profile initialized: ${owned.path}`);
     } else if (command === 'key') {
-      await setSecret(setupApiKeySlot(getConfig().tunnel.profileId), await readKey());
-      console.log('Restricted API key saved in encrypted storage.');
+      const slot = values.provider === 'openrouter' ? 'openRouterApiKey'
+        : values.provider === 'custom' ? 'customProviderApiKey' : setupApiKeySlot(getConfig().tunnel.profileId);
+      await setSecret(slot, await readKey());
+      console.log('Provider API key saved in encrypted storage.');
     } else if (command === 'approve') {
       await approveFolder(resolve(argument!));
       console.log('Folder approved.');
@@ -266,7 +271,13 @@ async function main(): Promise<void> {
       if (storedSecretsUnreadable()) throw new Error('Encrypted Node credentials are unreadable.');
       if (!values['bridge-only'] && getConfig().tunnel.kind === 'openai' && !apiKey)
         throw new Error('Set the restricted OpenAI API key with the key command before connecting.');
-      await serve(owned.path, values['bridge-only'] === true, values['show-url'] === true);
+      if (command === 'check') {
+        if (getConfig().ui.chatBrowser === 'cos' || getConfig().ui.linuxDesktopEnabled)
+          throw new Error('Node mode requires an external browser and native Linux Desktop disabled.');
+        console.log('Node profile and required credentials are ready.');
+      } else {
+        await serve(owned.path, values['bridge-only'] === true, values['show-url'] === true);
+      }
     }
   } finally {
     await flushLogBeforeExit();

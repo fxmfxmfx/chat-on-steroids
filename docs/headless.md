@@ -79,6 +79,36 @@ WantedBy=graphical-session.target
 
 Replace the paths with your own (use `command -v node` to find Node). The user session must already have access to the unlocked Secret Service. Run `systemctl --user daemon-reload` and `systemctl --user start chat-on-steroids-node`. Enable at login only if your desktop starts the graphical session target and the keyring is available. Do not put `--show-url` in the unit because journald retains stdout.
 
+### Optional OpenRC user service (Gentoo)
+
+The included user service starts the standalone Node daemon, not Electron. After building and initializing the profile, install it with:
+
+```sh
+install -Dm755 scripts/openrc/chat-on-steroids-node \
+  "${XDG_CONFIG_HOME:-$HOME/.config}/rc/init.d/chat-on-steroids-node"
+node out/headless/main.cjs check
+```
+
+By default the service uses `$HOME/Projects/chat-on-steroids`, `/usr/bin/node` and the normal Node profile. Override `cos_checkout`, `cos_node` or `cos_profile` in your user OpenRC `conf.d/chat-on-steroids-node` file if needed.
+
+OpenRC filters environment variables. If your desktop session uses D-Bus for Secret Service, allow the following variables in your **user** `~/.config/rc/rc.conf` (merge with an existing allowlist instead of replacing it):
+
+```sh
+rc_env_allow="DBUS_SESSION_BUS_ADDRESS DISPLAY WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XAUTHORITY"
+```
+
+Quit the old desktop CoS completely and start the new service from the graphical session:
+
+```sh
+rc-service --user chat-on-steroids-node start
+rc-service --user chat-on-steroids-node status
+rc-service --user chat-on-steroids-node stop
+```
+
+The service refuses to start while a desktop CoS process or a normal companion bridge port is active. Its logs are in the private Node profile (`service.log` and `service.err`); connector URLs and keys are not printed by the service. Start it manually after your session bus and keyring are available. Only add it to an automatic runlevel with `rc-update --user add chat-on-steroids-node default` if that runlevel actually starts after the graphical session and Secret Service are ready. PAM-started user OpenRC may start before D-Bus; a desktop-session autostart of the rc-service command is preferable on such systems.
+
+For a Goal provider key, the same private stdin-based setup described above supports `key --provider openrouter` or `key --provider custom` in addition to the default OpenAI key.
+
 ## Scope and compatibility
 
 The daemon retains browser-based Workspace, Core files and shell, MCP, queues, planner, worker orchestration, wake-prime, durable state, skills, plugin runtime and optional local control API. The new private extension panel handles folder grants and selected worker settings. Native Desktop input, the embedded CoS browser, tray/window UI, desktop notifications, sounds, pets, Electron settings/updater and OS sleep-prevention integrations are not provided by the Node daemon. It refuses to enable native Linux Desktop or the embedded CoS browser rather than automatically approving native input. Advanced settings not exposed by the private browser panel can be edited in the Node profile's `config.json` while stopped; do not copy credentials or an entire old profile into it.

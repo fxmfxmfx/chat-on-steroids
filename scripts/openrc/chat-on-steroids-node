@@ -1,0 +1,40 @@
+#!/sbin/openrc-run
+
+# Install as ~/.config/rc/init.d/chat-on-steroids-node (user OpenRC).
+# Optional overrides in ~/.config/rc/conf.d/chat-on-steroids-node.
+name="Chat On Steroids Node"
+description="Standalone local MCP and Firefox/LibreWolf bridge, without Electron"
+
+cos_checkout="${cos_checkout:-${HOME}/Projects/chat-on-steroids}"
+cos_profile="${cos_profile:-${XDG_CONFIG_HOME:-${HOME}/.config}/chat-on-steroids-node}"
+command="${cos_node:-/usr/bin/node}"
+directory="${cos_checkout}"
+command_args="\"${cos_checkout}/out/headless/main.cjs\" --profile \"${cos_profile}\" serve"
+command_background=true
+pidfile="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/chat-on-steroids-node.pid"
+output_log="${cos_profile}/service.log"
+error_log="${cos_profile}/service.err"
+retry="TERM/90/KILL/5"
+umask=0077
+
+start_pre() {
+    if [ ! -x "$command" ] || [ ! -r "$cos_checkout/out/headless/main.cjs" ]; then
+        eerror "Node or built daemon missing; run npm run headless:build in the checkout"
+        return 1
+    fi
+    if [ ! -r "$cos_profile/cos-node-profile-v1" ]; then
+        eerror "Initialize the private Node profile first"
+        return 1
+    fi
+    if [ -z "$DBUS_SESSION_BUS_ADDRESS" ] && [ -S "${XDG_RUNTIME_DIR}/bus" ]; then
+        export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
+    fi
+    if [ -z "$DBUS_SESSION_BUS_ADDRESS" ]; then
+        eerror "Start this user service from the desktop session with its unlocked Secret Service"
+        return 1
+    fi
+    # Ignore inherited test/development ports; production is discoverable normally.
+    unset CLF_BRIDGE_PORTS ELECTRON_RUN_AS_NODE
+    "$command" "$cos_checkout/scripts/headless-openrc-guard.mjs" || return 1
+    "$command" "$cos_checkout/out/headless/main.cjs" --profile "$cos_profile" check || return 1
+}

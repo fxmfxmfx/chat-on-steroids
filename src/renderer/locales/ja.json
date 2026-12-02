@@ -4036,5 +4036,12 @@
   "Linux keeps the app reachable": "Linux でもアプリに届く",
   "Closing the window on a desktop without a tray minimizes it instead of hiding it.": "トレイのないデスクトップでウィンドウを閉じると、隠さず最小化します。",
   "Commands say how they ended": "コマンドが終了の仕方を伝える",
-  "A command killed by a signal now reports 128 plus the signal number.": "シグナルで終了したコマンドは、128 にシグナル番号を足した値を報告します。"
+  "A command killed by a signal now reports 128 plus the signal number.": "シグナルで終了したコマンドは、128 にシグナル番号を足した値を報告します。",
+  "Extension build does not match this app": "拡張機能のビルドがこのアプリと一致しません",
+  "Extension build not verified": "拡張機能のビルドは未確認です",
+  "Rebuild or reinstall this app from the fork.": "フォークからこのアプリを再ビルドまたは再インストールしてください。",
+  "Load the matching fork add-on using about:debugging, then refresh ChatGPT.": "about:debugging から対応するフォークのアドオンを読み込み、ChatGPT を更新してください。",
+  "Disable other copies and reload the extension from this app’s folder, then refresh ChatGPT.": "他のコピーを無効にし、このアプリのフォルダーから拡張機能を再読み込みして、ChatGPT を更新してください。",
+  "Fork extension instructions": "フォークの拡張機能の手順",
+  "Use the matching fork add-on, not the official release.": "公式リリースではなく、対応するフォークのアドオンを使用してください。"
 }

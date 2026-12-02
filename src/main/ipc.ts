@@ -4,7 +4,6 @@ import { onChatsAtOnceChange, resumeAutomaticSends } from './chats-at-once.js';
 import { MAX_CHAT_STYLE_CHARS } from '../shared/chat-style.js';
 import { registerWorkspaceTerminalIpc } from './workspace-terminal-ipc.js';
 import { forgetSurfaceTokens } from './mcp/persistent-paths.js';
-import { firefoxAddonUrl } from '../shared/firefox-addon.js';
 import { approvalCardView, requestApprovalAnswer } from './approval-wait.js';
 import { registerDictationIpc } from './dictation.js';
 import { CONNECTOR_SUFFIX_MAX, CONNECTOR_SUFFIX_PATTERN } from '../shared/connector-names.js';
@@ -143,8 +142,8 @@ import {
   browserPickupContext,
   notifyBrowserActivity
 } from './bridge.js';
-import { extensionDir } from './extension-path.js';
-import { APP_VERSION, extensionDownloadUrl } from './version.js';
+import { extensionDir, shippedExtensionArchive } from './extension-path.js';
+import { APP_VERSION } from './version.js';
 import {
   deleteSession,
   clearImageStorage,
@@ -2133,9 +2132,10 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       await openInPreferredBrowser('https://chatgpt.com/', { browser, reveal: true });
       return true;
     }
-    // Firefox installs the signed add-on from its release download; it asks before adding it.
+    // This fork does not ship a Mozilla-signed add-on. Never direct the user
+    // to upstream's signed package with the same version but different code.
     if (browser === 'firefox') {
-      await openInPreferredBrowser(firefoxAddonUrl(APP_VERSION), { browser, reveal: true });
+      await openInPreferredBrowser('https://github.com/whenyoufind/chat-on-steroids#matching-fork-extension', { browser, reveal: true });
       return true;
     }
     // A browser opens its own internal pages only from its address bar: given on the command line,
@@ -2659,9 +2659,13 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   handle('bridge:diagnostics', async () => companionDiagnostics());
 
   handle('bridge:downloadExtension', async () => {
-    // This is a recovery path for the extension bundled with *this installed app*. Never use
-    // releases/latest here: an old app must not fetch a newer extension with a newer protocol.
-    await shell.openExternal(extensionDownloadUrl(app.getVersion()));
+    const bytes = shippedExtensionArchive();
+    const options: Electron.SaveDialogOptions = { defaultPath: 'Chat-On-Steroids-Fork-Extension.zip',
+      filters: [{ name: 'ZIP', extensions: ['zip'] }] };
+    const owner = getWindow();
+    const chosen = owner && !owner.isDestroyed() ? await dialog.showSaveDialog(owner, options) : await dialog.showSaveDialog(options);
+    if (chosen.canceled || !chosen.filePath) return false;
+    await fs.writeFile(chosen.filePath, bytes);
     return true;
   });
 

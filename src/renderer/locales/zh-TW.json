@@ -4036,5 +4036,12 @@
   "Linux keeps the app reachable": "Linux 上應用程式始終可存取",
   "Closing the window on a desktop without a tray minimizes it instead of hiding it.": "在沒有系統匣的桌面上關閉視窗會將其最小化，而不是隱藏。",
   "Commands say how they ended": "指令會說明如何結束",
-  "A command killed by a signal now reports 128 plus the signal number.": "被訊號終止的指令現在會回報 128 加訊號編號。"
+  "A command killed by a signal now reports 128 plus the signal number.": "被訊號終止的指令現在會回報 128 加訊號編號。",
+  "Extension build does not match this app": "擴充功能組建與此應用程式不符",
+  "Extension build not verified": "擴充功能組建未驗證",
+  "Rebuild or reinstall this app from the fork.": "請從 fork 重新組建或安裝此應用程式。",
+  "Load the matching fork add-on using about:debugging, then refresh ChatGPT.": "透過 about:debugging 載入相符的 fork 附加元件，然後重新整理 ChatGPT。",
+  "Disable other copies and reload the extension from this app’s folder, then refresh ChatGPT.": "停用其他副本，從此應用程式的資料夾重新載入擴充功能，然後重新整理 ChatGPT。",
+  "Fork extension instructions": "Fork 擴充功能安裝說明",
+  "Use the matching fork add-on, not the official release.": "請使用相符的 fork 附加元件，而非官方版本。"
 }

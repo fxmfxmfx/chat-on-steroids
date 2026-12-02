@@ -118,6 +118,16 @@ This notice states the project's intended use; it does not certify compliance or
 
 <br />
 
+## Matching fork extension
+
+The desktop and browser extension must come from the same **fork build**, even when both show the same release version. Setup and Update all check the extension's build stamp. A mismatch or missing stamp is not a successful check; it does not forcibly disconnect active chats.
+
+- **Chrome, Chromium, Edge, Brave:** finish active work, disable other CoS extensions, and load the folder shown by **Open extension folder** in the fork app. If you need a ZIP, **Download extension ZIP** exports the app's own bundled extension. Reload the extension and refresh ChatGPT after switching builds.
+- **From source:** use the same fork revision as your desktop app. Run `node scripts/write-extension-stamp.mjs` before loading `extension/` (normal npm build and dev commands do this automatically).
+- **Firefox / LibreWolf 140+:** from the matching fork revision run `node scripts/stage-firefox-extension.mjs`. Disable the official add-on, open `about:debugging#/runtime/this-firefox`, choose **Load Temporary Add-on**, and select `release/firefox-extension/manifest.json`. Refresh ChatGPT. The temporary add-on must be loaded again after a browser restart. The fork does not provide a Mozilla-signed XPI.
+
+An installed official extension may have the same displayed version but a different build stamp. Do not copy a stamp from another build to silence the warning.
+
 ## Get started
 
 1. **Install CoS** and open **Settings → Setup**. It walks you through seven short steps, with pictures of what to click.

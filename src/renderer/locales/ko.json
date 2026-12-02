@@ -4036,5 +4036,12 @@
   "Linux keeps the app reachable": "Linux에서도 앱에 접근 가능",
   "Closing the window on a desktop without a tray minimizes it instead of hiding it.": "트레이가 없는 데스크톱에서 창을 닫으면 숨기지 않고 최소화합니다.",
   "Commands say how they ended": "명령이 종료 방식을 알려 줌",
-  "A command killed by a signal now reports 128 plus the signal number.": "시그널로 종료된 명령은 이제 128에 시그널 번호를 더한 값을 보고합니다."
+  "A command killed by a signal now reports 128 plus the signal number.": "시그널로 종료된 명령은 이제 128에 시그널 번호를 더한 값을 보고합니다.",
+  "Extension build does not match this app": "확장 프로그램 빌드가 이 앱과 일치하지 않습니다",
+  "Extension build not verified": "확장 프로그램 빌드가 확인되지 않았습니다",
+  "Rebuild or reinstall this app from the fork.": "포크에서 이 앱을 다시 빌드하거나 설치하세요.",
+  "Load the matching fork add-on using about:debugging, then refresh ChatGPT.": "about:debugging에서 일치하는 포크 애드온을 로드한 뒤 ChatGPT를 새로고침하세요.",
+  "Disable other copies and reload the extension from this app’s folder, then refresh ChatGPT.": "다른 복사본을 비활성화하고 이 앱의 폴더에서 확장 프로그램을 다시 로드한 뒤 ChatGPT를 새로고침하세요.",
+  "Fork extension instructions": "포크 확장 프로그램 설치 안내",
+  "Use the matching fork add-on, not the official release.": "공식 릴리스가 아닌 일치하는 포크 애드온을 사용하세요."
 }

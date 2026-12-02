@@ -1,6 +1,7 @@
 import type { AppState } from '../shared/types.js';
 import { isNewer } from '../shared/types.js';
 import { t } from './i18n.js';
+import { extensionBuildProblem } from './extension-build.js';
 import { updateErrorNeedsDiagnostics, updateErrorNextStep, updateErrorText } from './update-error.js';
 
 interface ReadinessRow {
@@ -22,7 +23,8 @@ export function updateReadiness(next: AppState): ReadinessRow[] {
     : update.stage === 'downloading' ? t('Downloading {0}', [update.latest])
     : update.latest ? (update.stage === 'ready' ? t('Ready to install {0}', [update.latest]) : t('Install {0} manually', [update.latest]))
     : appReady ? t('Up to date') : t('Not checked yet');
-  const extensionReady = bridge.running && bridge.paired && bridge.present && bridge.extensionVersion === update.current;
+  const buildProblem = bridge.present && bridge.paired ? extensionBuildProblem(bridge.extensionBuild) : null;
+  const extensionReady = bridge.running && bridge.paired && bridge.present && bridge.extensionVersion === update.current && !buildProblem;
   const extensionOlder = !!bridge.extensionVersion && isNewer(update.current, bridge.extensionVersion);
   const appOlder = !!bridge.extensionVersion && isNewer(bridge.extensionVersion, update.current);
   const connectionFailed = ['offline', 'auth-failed', 'tunnel-unavailable'].includes(status.state);
@@ -34,12 +36,12 @@ export function updateReadiness(next: AppState): ReadinessRow[] {
         ? updateErrorNextStep(update.error!) : t('Choose Update all to retry. You can keep using the current app.')
         : next.platform?.family === 'macos' && update.stage === 'idle' && update.latest
           ? t('Finish active work and fully quit Chat On Steroids. Replace the app in /Applications, then open the updated app from there.') : undefined },
-    { id: 'extension', label: t('Browser extension'), status: extensionReady ? 'pass' : 'not-run',
+    { id: 'extension', label: t('Browser extension'), status: extensionReady ? 'pass' : buildProblem && bridge.extensionBuild?.status === 'mismatch' ? 'fail' : 'not-run',
       detail: (bridge.extensionVersion ? t('Version {0}', [bridge.extensionVersion]) + ' · ' : '') +
-        (extensionReady ? t('Connected') : !bridge.present || !bridge.paired ? t('Not connected') :
+        (buildProblem ? buildProblem.title : extensionReady ? t('Connected') : !bridge.present || !bridge.paired ? t('Not connected') :
           bridge.extensionVersion ? t('App and extension versions differ') : t('Version not verified')),
       reason: !bridge.running ? bridge.error ?? undefined : undefined,
-      nextStep: extensionReady ? undefined : extensionOlder
+      nextStep: extensionReady ? undefined : buildProblem ? buildProblem.detail : extensionOlder
         ? t("Let active chats finish, then reload the browser extension in your browser.")
         : appOlder ? t('Choose Update all to check for updates and update the app.')
         : t("Open ChatGPT with the browser extension enabled, then choose Review setup.") }

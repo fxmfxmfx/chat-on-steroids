@@ -5,6 +5,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 // @ts-expect-error Packaging scripts are plain ESM JavaScript.
 import { firefoxManifest, stageFirefoxExtension } from '../scripts/stage-firefox-extension.mjs';
+// @ts-expect-error Packaging scripts are plain ESM JavaScript.
+import { extensionStamp } from '../scripts/write-extension-stamp.mjs';
 import { APP_VERSION } from '../src/main/version.js';
 
 const root = process.cwd();
@@ -77,6 +79,7 @@ describe('Firefox companion packaging groundwork', () => {
 
     await stageFirefoxExtension(target);
 
+    expect((await fs.readFile(path.join(target, 'build-stamp.txt'), 'utf8')).trim()).toBe(extensionStamp(extensionRoot));
     const manifest = JSON.parse(await fs.readFile(path.join(target, 'manifest.json'), 'utf8'));
     expect(manifest.background).toEqual({ scripts: ['background.js'], type: 'module' });
     for (const relative of [

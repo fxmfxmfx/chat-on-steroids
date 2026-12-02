@@ -1,6 +1,7 @@
 import { isNewer, type AppState, type ChatBrowser } from '../shared/types.js';
 import { $, run } from './dom.js';
 import { onLanguageChange, t, ui } from './i18n.js';
+import { extensionBuildProblem } from './extension-build.js';
 import { extensionPicture, quoted, renderExtensionPicture } from './extension-pictures.js';
 
 type ExternalBrowser = Exclude<ChatBrowser, 'cos'>;
@@ -69,7 +70,7 @@ export function initBrowserSetup(actions: {
    * language change through ui(), like every other text.
    */
   const paintInstallSteps = (label: string): void => {
-    // Firefox installs the signed add-on from this version's release: no Developer mode, no folder.
+    // Firefox uses the matching fork's Gecko package; the instructions explain temporary installation.
     const gecko = external === 'firefox';
     for (const step of $('browserExtensionStage').querySelectorAll<HTMLElement>('[data-install-engine]')) {
       step.hidden = step.dataset.installEngine !== (gecko ? 'gecko' : 'chromium');
@@ -124,7 +125,8 @@ export function initBrowserSetup(actions: {
     // The browser keeps the extension off chatgpt.com (site access "On click", a revoked Firefox
     // permission): it can pair, but nothing could ever run on a ChatGPT page.
     const blocked = live && observation?.chatgptAccess === false;
-    ready = state.bridge.running && state.bridge.paired && (live || proof !== null) && knownVersion && !outdated && !blocked;
+    const buildProblem = live ? extensionBuildProblem(observation?.build) : null;
+    ready = state.bridge.running && state.bridge.paired && (live || proof !== null) && knownVersion && !outdated && !blocked && !buildProblem;
     if (!steered) phase = ready ? 'location' : 'extension';
     const cos = browser === 'cos';
     $('browserExtensionStage').hidden = phase !== 'extension';
@@ -155,6 +157,7 @@ export function initBrowserSetup(actions: {
     ui($('setupExternalLabel'), 'textContent', () => t('Use {0} and your existing profile.', [label]));
     ui($('extensionStatus'), 'textContent', () => ready ? (live ? t('Extension connected and up to date') : t('Extension installed and up to date'))
       : blocked ? t('The extension may not open ChatGPT')
+      : buildProblem ? buildProblem.title
       : outdated ? t('Update your extension')
       : live && !knownVersion ? t('Extension version could not be verified')
       : t('Waiting for the browser extension'));
@@ -163,6 +166,7 @@ export function initBrowserSetup(actions: {
       : !state.secureStorage?.available && state.secureStorage ? t('Secure credential storage is unavailable, so the extension cannot pair safely.')
       : !state.bridge.running ? t('Browser bridge could not start: {0}', [state.bridge.error ?? t('Not connected yet')])
       : blocked ? t('{0} keeps the extension off chatgpt.com. In the extension’s details, allow it on chatgpt.com (“Site access” in Chrome, Edge and Brave, “Permissions” in Firefox), then reload ChatGPT.', [label])
+      : buildProblem ? buildProblem.detail
       : outdated || (live && !knownVersion) ? t('Load the extension from this app’s folder, then reload it in your browser.')
       : '');
     $('extensionSetupDetail').hidden = !$('extensionSetupDetail').textContent;

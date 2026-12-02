@@ -4036,5 +4036,12 @@
   "Linux keeps the app reachable": "Linux giữ ứng dụng luôn truy cập được",
   "Closing the window on a desktop without a tray minimizes it instead of hiding it.": "Đóng cửa sổ trên máy tính để bàn không có khay hệ thống sẽ thu nhỏ nó thay vì ẩn đi.",
   "Commands say how they ended": "Lệnh cho biết nó kết thúc ra sao",
-  "A command killed by a signal now reports 128 plus the signal number.": "Lệnh bị một tín hiệu dừng giờ báo 128 cộng số hiệu tín hiệu."
+  "A command killed by a signal now reports 128 plus the signal number.": "Lệnh bị một tín hiệu dừng giờ báo 128 cộng số hiệu tín hiệu.",
+  "Extension build does not match this app": "Bản dựng tiện ích không khớp với ứng dụng này",
+  "Extension build not verified": "Chưa xác minh bản dựng tiện ích",
+  "Rebuild or reinstall this app from the fork.": "Hãy dựng lại hoặc cài lại ứng dụng này từ fork.",
+  "Load the matching fork add-on using about:debugging, then refresh ChatGPT.": "Tải tiện ích tương ứng từ fork bằng about:debugging, sau đó tải lại ChatGPT.",
+  "Disable other copies and reload the extension from this app’s folder, then refresh ChatGPT.": "Tắt các bản sao khác, tải lại tiện ích từ thư mục của ứng dụng này, sau đó tải lại ChatGPT.",
+  "Fork extension instructions": "Hướng dẫn cài tiện ích từ fork",
+  "Use the matching fork add-on, not the official release.": "Dùng tiện ích tương ứng từ fork, không dùng bản phát hành chính thức."
 }

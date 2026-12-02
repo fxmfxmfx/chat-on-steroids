@@ -4121,5 +4121,12 @@
   "Linux keeps the app reachable": "Linux uygulamayı erişilebilir tutar",
   "Closing the window on a desktop without a tray minimizes it instead of hiding it.": "Tepsisi olmayan bir masaüstünde pencereyi kapatmak onu gizlemek yerine küçültür.",
   "Commands say how they ended": "Komutlar nasıl bittiğini söyler",
-  "A command killed by a signal now reports 128 plus the signal number.": "Bir sinyalle sonlandırılan komut artık 128 artı sinyal numarasını bildirir."
+  "A command killed by a signal now reports 128 plus the signal number.": "Bir sinyalle sonlandırılan komut artık 128 artı sinyal numarasını bildirir.",
+  "Extension build does not match this app": "Uzantı derlemesi bu uygulamayla eşleşmiyor",
+  "Extension build not verified": "Uzantı derlemesi doğrulanmadı",
+  "Rebuild or reinstall this app from the fork.": "Bu uygulamayı fork üzerinden yeniden derleyin veya yükleyin.",
+  "Load the matching fork add-on using about:debugging, then refresh ChatGPT.": "about:debugging ile eşleşen fork eklentisini yükleyin, ardından ChatGPT’yi yenileyin.",
+  "Disable other copies and reload the extension from this app’s folder, then refresh ChatGPT.": "Diğer kopyaları devre dışı bırakın, uzantıyı bu uygulamanın klasöründen yeniden yükleyin ve ChatGPT’yi yenileyin.",
+  "Fork extension instructions": "Fork uzantısı kurulum talimatları",
+  "Use the matching fork add-on, not the official release.": "Resmî sürüm yerine eşleşen fork eklentisini kullanın."
 }

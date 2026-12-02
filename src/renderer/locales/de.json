@@ -4121,5 +4121,12 @@
   "Linux keeps the app reachable": "Linux hält die App erreichbar",
   "Closing the window on a desktop without a tray minimizes it instead of hiding it.": "Das Schließen des Fensters auf einem Desktop ohne Tray minimiert es, statt es zu verstecken.",
   "Commands say how they ended": "Befehle sagen, wie sie endeten",
-  "A command killed by a signal now reports 128 plus the signal number.": "Ein von einem Signal beendeter Befehl meldet jetzt 128 plus die Signalnummer."
+  "A command killed by a signal now reports 128 plus the signal number.": "Ein von einem Signal beendeter Befehl meldet jetzt 128 plus die Signalnummer.",
+  "Extension build does not match this app": "Der Erweiterungs-Build passt nicht zu dieser App",
+  "Extension build not verified": "Erweiterungs-Build nicht verifiziert",
+  "Rebuild or reinstall this app from the fork.": "Baue diese App erneut aus dem Fork oder installiere sie neu.",
+  "Load the matching fork add-on using about:debugging, then refresh ChatGPT.": "Lade das passende Fork-Add-on über about:debugging und aktualisiere danach ChatGPT.",
+  "Disable other copies and reload the extension from this app’s folder, then refresh ChatGPT.": "Deaktiviere andere Kopien, lade die Erweiterung aus dem Ordner dieser App neu und aktualisiere danach ChatGPT.",
+  "Fork extension instructions": "Anleitung für die Fork-Erweiterung",
+  "Use the matching fork add-on, not the official release.": "Verwende das passende Fork-Add-on, nicht die offizielle Version."
 }

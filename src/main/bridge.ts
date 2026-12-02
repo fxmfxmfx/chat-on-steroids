@@ -719,6 +719,29 @@ const listeners = new Set<() => void>();
  * updates its add-on on its own schedule - and one shared value followed whichever asked last.
  */
 const extensionVersions = new Map<string, { version: string; engine?: 'gecko'; seenAt: number }>();
+// Unlike version announcements, build verification uses accepted, compatible
+// connections only. One correct browser must not hide another wrong copy.
+type BuildReport = { stamp: string | null; engine?: 'gecko'; seenAt: number };
+const extensionBuildReports = new Map<string, BuildReport>();
+function extensionBuildSource(req: http.IncomingMessage): string {
+  return browserOf(req) ?? (req.headers['x-extension-host'] === 'cos' ? 'cos' : geckoExtension(req) ? 'gecko' : 'unknown');
+}
+function buildVerdict(report?: BuildReport): NonNullable<BridgeStatus['extensionBuild']> {
+  const expected = shippedExtensionBuild(), reported = report?.stamp ?? null;
+  return { status: !expected || !reported ? 'unverified' : expected === reported ? 'matching' : 'mismatch',
+    expected, reported, ...(report?.engine ? { engine: report.engine } : {}) };
+}
+function freshBuildReport(key: string): BuildReport | undefined {
+  const report = extensionBuildReports.get(key);
+  return report && Date.now() - report.seenAt < BROWSER_PRESENT_MS ? report : undefined;
+}
+function reportedBuild(): NonNullable<BridgeStatus['extensionBuild']> {
+  const reports = [...extensionBuildReports.keys()].map(freshBuildReport).filter((report): report is BuildReport => !!report);
+  const verdicts = reports.map(buildVerdict);
+  return verdicts.find(v => v.status === 'mismatch') ?? verdicts.find(v => v.status === 'unverified') ??
+    verdicts[0] ?? buildVerdict();
+}
+
 /**
  * When each (version, build) pair was last announced. Two browsers with the extension installed
  * alternate requests, and a single "current" pair would turn every alternation into a fresh
@@ -1293,6 +1316,7 @@ export async function bridgeStatus(): Promise<BridgeStatus> {
     present: browserPresent() || browserWakeConnected(),
     lastSeenAt,
     ...versionStatus(),
+    ...(stored && stored !== BROWSER_DISCONNECTED && (browserPresent() || browserWakeConnected()) ? { extensionBuild: reportedBuild() } : {}),
     externalExtension: externalExtensionStatus(),
     cosExtension: { present: cosExtensionPresent() },
     automaticPauseUntil: chatsAtOnceStatus().pauseUntil
@@ -1327,6 +1351,7 @@ function externalExtensionStatus(): BridgeStatus['externalExtension'] {
       ? externalExtension.signedIn ?? null : null,
     proof: proof && { version: proof.version, signedIn: proof.signedIn },
     ...(externalExtension?.engine ? { engine: externalExtension.engine } : {}),
+    ...(externalExtensionPresent() ? { build: buildVerdict(freshBuildReport(externalExtension?.browserId ?? (externalExtension?.engine === 'gecko' ? 'gecko' : 'unknown'))) } : {}),
     ...(externalExtension?.chatgptAccess !== undefined && externalExtensionPresent() ? { chatgptAccess: externalExtension.chatgptAccess } : {})
   };
 }
@@ -1670,7 +1695,7 @@ function scheduleBrowserPresence(): void {
   const now = Date.now();
   // A browser's version entry ages out too, and the reported version may change with it.
   const deadlines = [lastSeenAt, externalExtension?.seenAt ?? null, externalExtension?.loginAt ?? null, cosExtensionSeenAt,
-    ...[...extensionVersions.values()].map(entry => entry.seenAt)]
+    ...[...extensionVersions.values(), ...extensionBuildReports.values()].map(entry => entry.seenAt)]
     .filter((at): at is number => at !== null && at + BROWSER_PRESENT_MS > now)
     .map(at => at + BROWSER_PRESENT_MS);
   if (!server || deadlines.length === 0) return;
@@ -1683,11 +1708,19 @@ function scheduleBrowserPresence(): void {
 }
 
 function noteBrowserSeen(req: http.IncomingMessage): boolean {
+  const source = extensionBuildSource(req);
+  const prior = freshBuildReport(source);
+  const report: BuildReport = { stamp: extensionBuildOf(req), ...(geckoExtension(req) ? { engine: 'gecko' } : {}), seenAt: Date.now() };
+  extensionBuildReports.set(source, report);
+  if (extensionBuildReports.size > 16) {
+    const oldest = [...extensionBuildReports].sort((a, b) => a[1].seenAt - b[1].seenAt)[0];
+    if (oldest) extensionBuildReports.delete(oldest[0]);
+  }
   const externalAppeared = noteExternalExtension(req);
   const wasPresent = browserPresent();
   lastSeenAt = Date.now();
   scheduleBrowserPresence();
-  return !wasPresent || externalAppeared;
+  return !wasPresent || externalAppeared || !prior || prior.stamp !== report.stamp || prior.engine !== report.engine;
 }
 
 /**
@@ -1706,6 +1739,7 @@ export async function unpair(): Promise<void> {
   await withBrowserCredentials(async () => {
     await setSecret('bridgeToken', BROWSER_DISCONNECTED);
     lastSeenAt = null;
+    extensionBuildReports.clear();
     if (externalExtension) externalExtension.seenAt = null;
     cosExtensionSeenAt = null;
     scheduleBrowserPresence();
@@ -1880,7 +1914,7 @@ function noteExtensionVersion(req: http.IncomingMessage): void {
       // Only an extension loaded from some other folder stays behind and needs a manual reload.
       logInfo(geckoExtension(req)
         ? `bridge: Firefox is running add-on build ${stamp}, but this app ships ${shipped}. Firefox updates the ` +
-          'add-on by itself; to do it now, choose Check for Updates on its about:addons page.'
+          'signed add-on by itself; load the matching fork build via about:debugging instead.'
         : `bridge: the browser is running extension build ${stamp}, but this app ships ${shipped}. ` +
           'It updates itself once no chat is busy. If it stays on the old build, Chrome loaded it from a ' +
           'different folder: load the CoS extension folder again at chrome://extensions.'
@@ -7355,6 +7389,7 @@ export async function stopBridge(): Promise<void> {
     // A stopped listener cannot currently see the extension. Require one fresh authenticated
     // request after the next start rather than carrying a recent sighting across bridge lifetimes.
     lastSeenAt = null;
+    extensionBuildReports.clear();
     if (externalExtension) externalExtension.seenAt = null;
     cosExtensionSeenAt = null;
     clearCompanionDiagnostics();
@@ -13753,6 +13788,7 @@ export function resetBridgeForTests(): void {
   pendingFollow = null;
   openingCustody.clear();
   extensionVersions.clear();
+  extensionBuildReports.clear();
   externalExtension = null;
   cosExtensionSeenAt = null;
   resetBrowserProofForTests();

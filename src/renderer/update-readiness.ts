@@ -38,7 +38,7 @@ export function paintUpdateReadiness(next: AppState, operationError: string | nu
   const signature = JSON.stringify([
     operationError, busy, next.update.current, next.update.latest, next.update.stage, next.update.error,
     next.update.checkedAt != null, next.bridge.extensionVersion, next.bridge.running, next.bridge.paired,
-    next.bridge.present, next.bridge.error, next.status.state,
+    next.bridge.present, next.bridge.error, next.bridge.extensionBuild, next.status.state,
     next.status.state !== 'connected' ? next.status.detail : null,
     rows.map(row => [row.id, row.status, !!row.schemaUnchecked]),
     (next.status.surfaces ?? []).map(surface => [surface.id, surface.connectorName,

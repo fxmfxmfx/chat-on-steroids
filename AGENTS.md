@@ -2923,10 +2923,12 @@ is present: Firefox's `gecko` add-on when Firefox is chosen, a Chromium copy oth
 and Brave cannot be told apart, so among them the last one polling wins). Lasting install proof
 is still recorded for every browser.
 
-Firefox (`chatBrowser: 'firefox'`) runs the Mozilla-signed add-on that each release attaches as
-`Chat-On-Steroids-Firefox.xpi` (`shared/firefox-addon.ts`); Setup opens this app version's download
-(`browser:setupOpen` with `firefox`/`extensions`) instead of the Developer mode and folder steps.
-Firefox gets the URL alone, without Chromium's switches. Its add-on sends
+In this fork, Setup must not send users to upstream's signed Firefox release or Chromium ZIP.
+Firefox (`chatBrowser: 'firefox'`) uses the matching fork revision staged by
+`scripts/stage-firefox-extension.mjs` and loaded via `about:debugging`. Setup opens the fork's
+installation instructions (`browser:setupOpen` with `firefox`/`extensions`); the Chromium recovery
+ZIP is exported from the app's actual bundled files. Firefox gets the URL alone, without
+Chromium's switches. Its add-on sends
 `x-extension-engine: gecko`; the bridge projects that as `externalExtension.engine`. The bridge keeps
 each browser's reported version (by `x-extension-browser`) and reports `extensionVersion` as the oldest
 among browsers heard from within a minute, with `extensionEngine: 'gecko'` when that one is Firefox, so
@@ -2937,6 +2939,19 @@ reloads there and reports the hold `browser-updates-itself` instead. While Firef
 browser, its add-on is never refused work as an out-of-date companion: Firefox may update it up to a
 day after the app, while a Chromium copy on the shipped build would otherwise win every claim. The
 CoS browser's Google sign-in handoff offers only Chrome, Edge and Brave.
+
+Build identity is independent of the manifest version. The canonical extension's existing
+`build-stamp.txt` is generated on package, npm build/dev, or explicit `extension:prepare`.
+The Firefox stager preserves that canonical runtime identity despite its manifest/packaging delta.
+Only accepted compatible connections contribute to the live `bridge.extensionBuild` verdict.
+Different browser identities retain separate reports, and a mismatch or missing stamp cannot be
+hidden by another matching browser. The UI warns on mismatches and cannot pass the live Setup or
+Update all build check on absent evidence. A disconnected browser's saved install/login proof is
+not fresh build evidence. Never force-disconnect a chat merely for a build warning; use the existing
+safe update machinery. A mutable per-user extension directory is not the app's expected build.
+The worker reports its package stamp, not a cryptographic attestation of every open tab: refresh
+ChatGPT after switching builds.
+
 
 ### Built-in browser
 

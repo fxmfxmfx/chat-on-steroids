@@ -1,4 +1,6 @@
 import { promises as fs } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { unzipSync, strFromU8 } from 'fflate';
 import path from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { makeTempDir, removeTempDir } from './helpers.js';
@@ -220,4 +222,39 @@ it('offers a newer extension build without touching the folder until an idle ext
   expect(prepareExtensionUpdate('bbbbbbbbbbbb')).toBeNull();
   expect(prepareExtensionUpdate('aaaaaaaaaaaa')).toEqual({ build: 'bbbbbbbbbbbb', ready: true });
   expect(materializedExtensionBuild()).toBe('bbbbbbbbbbbb');
+});
+
+it('exports the exact shipped extension, never a mutable user copy or a stale stamp', async () => {
+  base = await makeTempDir('cos-fork-extension-archive-');
+  const resources = path.join(base, 'resources'), bundled = path.join(resources, 'extension');
+  const userData = path.join(base, 'user-data');
+  const stable = path.join(userData, 'extension');
+  await fs.mkdir(bundled, { recursive: true });
+  await fs.mkdir(stable, { recursive: true });
+  const files = { 'fiber.js': 'current fork reader', 'manifest.json': '{"version":"2.1.57"}' };
+  const hash = createHash('sha256');
+  for (const [name, content] of Object.entries(files)) {
+    await fs.writeFile(path.join(bundled, name), content);
+    hash.update(name + '\0'); hash.update(content);
+  }
+  const stamp = hash.digest('hex').slice(0, 12);
+  await fs.writeFile(path.join(bundled, 'build-stamp.txt'), stamp + '\n');
+  await fs.writeFile(path.join(stable, 'manifest.json'), files['manifest.json']);
+  await fs.writeFile(path.join(stable, 'build-stamp.txt'), 'deadbeefcafe');
+  Object.defineProperty(process, 'resourcesPath', { configurable: true, writable: true, value: resources });
+  vi.doMock('electron', () => ({ app: { isPackaged: true, getPath: () => userData } }));
+  const { shippedExtensionBuild, shippedExtensionArchive, setShippedExtensionBuildForTest } = await import('../src/main/extension-path.js');
+  expect(shippedExtensionBuild()).toBe(stamp);
+  const zipped = unzipSync(shippedExtensionArchive());
+  expect(strFromU8(zipped['fiber.js']!)).toBe(files['fiber.js']);
+  expect(strFromU8(zipped['build-stamp.txt']!)).toBe(stamp + '\n');
+  await fs.writeFile(path.join(bundled, 'fiber.js'), 'old code');
+  expect(() => shippedExtensionArchive()).toThrow(/rebuild or reinstall/i);
+  await fs.writeFile(path.join(bundled, 'build-stamp.txt'), stamp + 'extra');
+  setShippedExtensionBuildForTest();
+  expect(shippedExtensionBuild()).toBeNull();
+  await fs.rm(bundled, { recursive: true });
+  setShippedExtensionBuildForTest();
+  expect(shippedExtensionBuild()).toBeNull();
+  expect(() => shippedExtensionArchive()).toThrow(/rebuild or reinstall/i);
 });

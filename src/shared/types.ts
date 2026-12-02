@@ -673,6 +673,14 @@ export interface LogEntry {
   agent?: string;
 }
 
+/** Build identity reported by a connected companion, not a version-number comparison. */
+export interface ExtensionBuildStatus {
+  status: 'matching' | 'mismatch' | 'unverified';
+  expected: string | null;
+  reported: string | null;
+  engine?: 'gecko';
+}
+
 /** What the renderer needs to know about the extension bridge, without any secrets. */
 export interface BridgeStatus {
   /** "Chats working at once" (#1694): ChatGPT asked the app to slow down; automatic sends wait until then. Null otherwise. */
@@ -696,6 +704,8 @@ export interface BridgeStatus {
    * this app process, which is why "no extension version" never means "outdated extension".
    */
   extensionVersion: string | null;
+  /** Worst build verdict among recently connected companions. */
+  extensionBuild?: ExtensionBuildStatus;
   /**
    * `gecko` when the browser that reported `extensionVersion` is Firefox, whose signed add-on
    * Firefox updates itself. With several browsers connected, that version is the oldest of them.
@@ -707,6 +717,7 @@ export interface BridgeStatus {
    */
   externalExtension?: {
     present: boolean; version: string | null; lastSeenAt: number | null; signedIn?: boolean | null;
+    build?: ExtensionBuildStatus;
     /** Kept across restarts: the version last seen there, and whether ChatGPT last answered signed in. */
     proof?: { version: string; signedIn: boolean | null } | null;
     /** `gecko`: Firefox's signed add-on, which Firefox updates itself. */

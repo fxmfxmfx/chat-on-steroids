@@ -194,3 +194,18 @@ it.each([
   paintUpdateReadiness(next, operationError);
   expect(dom.window.document.getElementById('updateDiagnosticsReport')!.hidden).toBe(!needsDiagnostics);
 });
+
+it('does not pass the extension check on version equality without matching build evidence', async () => {
+  const { updateReadiness } = await import('../src/renderer/update-readiness-state.js');
+  const next = state();
+  const row = () => updateReadiness(next).find(row => row.id === 'extension')!;
+  next.bridge.extensionBuild = { status: 'mismatch', expected: 'a0a0a0a0a0a0', reported: 'deadbeefcafe' };
+  expect(row()).toMatchObject({ status: 'fail' });
+  expect(row().detail).toContain('deadbeefcafe');
+  expect(row().nextStep).toContain('Disable other copies');
+  next.bridge.extensionBuild = { status: 'unverified', expected: 'a0a0a0a0a0a0', reported: null, engine: 'gecko' };
+  expect(row()).toMatchObject({ status: 'not-run' });
+  expect(row().nextStep).toContain('about:debugging');
+  next.bridge.extensionBuild = { status: 'matching', expected: 'a0a0a0a0a0a0', reported: 'a0a0a0a0a0a0' };
+  expect(row().status).toBe('pass');
+});

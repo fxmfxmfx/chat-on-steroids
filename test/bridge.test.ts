@@ -19963,6 +19963,49 @@ describe('which extension build is running', () => {
     expect(getLog().filter(entry => entry.message.includes('running extension build b1b1b1b1b1b1')).map(entry => entry.level)).toEqual(['info']);
   });
 
+  it('checks the exact build even at the same release version, including a missing or invalid stamp', async () => {
+    setShippedExtensionBuildForTest(SHIPPED);
+    await pair();
+    const expected = (status: string, reported: string | null) => ({ status, expected: SHIPPED, reported });
+    await request('GET', '/status', { extensionBuild: 'deadbeefcafe' });
+    expect((await bridgeStatus()).extensionBuild).toEqual(expected('mismatch', 'deadbeefcafe'));
+    await request('GET', '/status', { extensionBuild: SHIPPED });
+    expect((await bridgeStatus()).extensionBuild).toEqual(expected('matching', SHIPPED));
+    await request('GET', '/hello', { auth: null, extensionBuild: 'deadbeefcafe' });
+    expect((await bridgeStatus()).extensionBuild).toEqual(expected('matching', SHIPPED));
+    await request('GET', '/status', { extensionBuild: 'not-a-stamp' });
+    expect((await bridgeStatus()).extensionBuild).toEqual(expected('unverified', null));
+    await request('GET', '/status', { extensionBuild: SHIPPED });
+    setShippedExtensionBuildForTest(null);
+    expect((await bridgeStatus()).extensionBuild).toEqual({ status: 'unverified', expected: null, reported: SHIPPED });
+    await unpair();
+    expect((await bridgeStatus()).extensionBuild).toBeUndefined();
+  });
+
+  it('keeps build mismatches visible across two browsers and clears them after a matching reload', async () => {
+    setShippedExtensionBuildForTest(SHIPPED);
+    const chrome = 'chromeforkbuild1234', firefox = 'firefoxforkbuild1234';
+    const paired = await request('POST', '/pair', { auth: null, browser: chrome, host: 'browser', extensionBuild: SHIPPED });
+    token = paired.body.token;
+    const poll = (browser: string, extensionBuild?: string, engine?: string) =>
+      request('GET', '/status', { browser, host: 'browser', extensionBuild, engine });
+    await poll(firefox, 'deadbeefcafe', 'gecko');
+    await poll(chrome, SHIPPED);
+    expect((await bridgeStatus()).extensionBuild).toEqual({ status: 'mismatch', expected: SHIPPED, reported: 'deadbeefcafe', engine: 'gecko' });
+    await poll(firefox, undefined, 'gecko');
+    expect((await bridgeStatus()).extensionBuild).toEqual({ status: 'unverified', expected: SHIPPED, reported: null, engine: 'gecko' });
+    await poll(firefox, SHIPPED, 'gecko');
+    expect((await bridgeStatus()).extensionBuild?.status).toBe('matching');
+    await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'firefox' } });
+    await poll(firefox, 'deadbeefcafe', 'gecko');
+    expect((await bridgeStatus()).externalExtension?.build?.status).toBe('mismatch');
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 61_000);
+    try {
+      await poll(chrome, SHIPPED);
+      expect((await bridgeStatus()).extensionBuild?.status).toBe('matching');
+    } finally { clock.mockRestore(); }
+  });
+
   it('refuses work to an out-of-date companion only while an up-to-date one is present', async () => {
     // 2026-09-26: a second Chrome on the pre-update extension claimed a planner input the
     // current browser was waiting for, and could not finish it on the newer ChatGPT shell.

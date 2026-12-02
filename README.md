@@ -81,6 +81,11 @@ Create a bot with @BotFather, paste its token, and send the shown code to it. No
 
 <img src="docs/images/telegram-link.png" alt="Linking Telegram: send the shown /start code to your own bot" />
 
+**Native Telegram topics (opt-in):** send `/topics` in General, or tap **Topics** in the bot help. CoS enables private-chat topics and the sidebar using Bot API 10.5; if unavailable, enable Topics in @BotFather first. Each active, paused or automated bound chat gets its own topic, with a status marker in its title. Use `/chats` to open an idle chat, or `/topics all` to sync up to eight changed topics per pass (repeat for more). Write directly in a topic to steer that chat; `/status` shows controls, `/stop`, `/pause` and `/resume` target only that chat, and `/answer` retrieves its latest recorded answer. With **Include chat names and answers** enabled, new verified completed text answers in existing topics are mirrored silently, split into Telegram-sized messages; ordinary phone notification rules remain unchanged. The separate message-sending permission still applies, and no remote approval is allowed.
+
+Topic bindings survive restarts and Compact & Resume; they are scoped to the paired account and bot. `/topics off` stops syncing and routing native topics without deleting them or their history. Names are anonymized on subsequent sync when details are disabled (previously delivered messages cannot be retracted). A new pairing never reuses old mappings. If Telegram's response to a creation is uncertain, CoS blocks automatic duplicate creation; the legacy chat menu remains usable. A failed or interrupted answer mirror is not blindly replayed: use `/answer` to recover the recorded answer. Telegram controls its own topic ordering and client layout. New Chat creation, model selection, streaming drafts, and attachment transfer are not part of this first implementation.
+
+
 </td>
 <td width="50%" valign="top">
 

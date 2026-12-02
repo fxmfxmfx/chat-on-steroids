@@ -11,6 +11,7 @@ import type { MainText } from '../shared/main-texts.js';
 const LINK_STATE = 'telegram-link';
 /** Chats whose Goal or Loop `/pause` turned off: only these may `/resume` (2026-10-31). */
 const PAUSED_STATE = 'telegram-paused';
+const TOPICS_STATE = 'telegram-topics';
 
 export interface TelegramAppDeps {
   fetch(url: string, init: { method: string; body: string; headers: Record<string, string>; signal?: AbortSignal }): Promise<{ status: number; json(): Promise<unknown> }>;
@@ -20,6 +21,7 @@ export interface TelegramAppDeps {
   chats(): Promise<Array<StatusChat & { sessionId: string }>>;
   details(): boolean;
   lastAnswer(sessionId: string): Promise<string | null>;
+  completedAnswer?(sessionId: string, end: number): Promise<{ id: string; text: string } | null>;
   deny(sessionId: string, cardId: string): Promise<'denied' | 'already' | 'failed'>;
   /** The app's Stop on the chat's running turn; `nothing` when none runs. */
   stop(sessionId: string): Promise<'done' | 'nothing' | 'failed'>;
@@ -98,6 +100,7 @@ export async function startTelegram(deps: TelegramAppDeps): Promise<void> {
   const savedPaused = await readDurable<unknown>(PAUSED_STATE).catch(() => null);
   paused = new Set(Array.isArray(savedPaused) ? savedPaused.filter((id): id is string => typeof id === 'string' && id.length <= 200).slice(-200) : []);
   bot = createTelegram({
+    topicStore: { initial: await readDurable<unknown>(TOPICS_STATE).catch(() => null), save: state => writeDurableNow(TOPICS_STATE, state) },
     token: () => getSecret('telegramBotToken'),
     link: () => link,
     saveLink: async next => { await writeDurableNow(LINK_STATE, next); link = next; },
@@ -118,6 +121,7 @@ export async function startTelegram(deps: TelegramAppDeps): Promise<void> {
     details: deps.details,
     chats: async () => (await deps.chats()).map(chat => ({ ...chat, paused: paused.has(chat.sessionId) && chat.automation === null })),
     lastAnswer: deps.lastAnswer,
+    completedAnswer: deps.completedAnswer,
     deny: deps.deny,
     targets: async (action: ChatAction) => telegramTargets(action, await deps.chats(), paused),
     act: async (action: ChatAction, sessionId: string): Promise<'done' | 'nothing' | 'failed' | 'refused'> => {
@@ -149,7 +153,7 @@ export async function startTelegram(deps: TelegramAppDeps): Promise<void> {
     },
     steer: async (sessionId, text) => {
       const chat = (await deps.chats()).find(row => row.sessionId === sessionId);
-      if (chat?.own === false || chat?.available === false) { deps.log('telegram: a reply was refused: that chat is unavailable'); return 'refused'; }
+      if (!chat || chat.own === false || chat.available === false) { deps.log('telegram: a reply was refused: that chat is unavailable'); return 'refused'; }
       return deps.steer(sessionId, text);
     },
     text: (source: TelegramText, values) => fill(deps.mainText(source), values),
@@ -162,6 +166,9 @@ export async function startTelegram(deps: TelegramAppDeps): Promise<void> {
   });
   bot.start();
 }
+
+/** Coalesced by the bot; does nothing unless native topics were explicitly enabled. */
+export function noteTelegramSessionChange(ids: readonly string[]): void { bot?.sessionChanged(ids); }
 
 export function stopTelegram(): void { bot?.stop(); }
 
@@ -182,6 +189,8 @@ export async function connectTelegram(token: string): Promise<TelegramView> {
     appDeps?.log('telegram: a bot token was refused before saving: it does not look like a token from @BotFather');
     throw new Error('This does not look like a bot token. Copy it again from @BotFather: digits, a colon, then letters and digits.');
   }
+  // Stop old-account operations before replacing the token they would otherwise read.
+  if (link) await bot.disconnect();
   await setSecret('telegramBotToken', trimmed);
   try {
     return await bot.connect();

@@ -6,7 +6,7 @@ const TOKEN = '123456789:AAbbCCddEEffGGhhIIjjKKllMMnnOOppQQ1';
 const ME = 4242, STRANGER = 777;
 
 /** A scripted Telegram: getUpdates hands out what tests queue, then waits like a long poll. */
-function fakeTelegram(options: { token?: string | null; link?: TelegramLink | null; now?: () => number } = {}) {
+function fakeTelegram(options: { token?: string | null; link?: TelegramLink | null; now?: () => number; topicState?: { value: unknown } } = {}) {
   const calls: Array<{ method: string; params: Record<string, any> }> = [];
   const batches: Array<TelegramReply | Error> = [];
   let waiting: ((reply: TelegramReply | Error) => void) | null = null;
@@ -20,19 +20,22 @@ function fakeTelegram(options: { token?: string | null; link?: TelegramLink | nu
   const targets = vi.fn(async (_action: 'stop' | 'pause' | 'resume') => [] as Array<{ sessionId: string }>);
   const act = vi.fn(async (_action: 'stop' | 'pause' | 'resume', _sessionId: string) => 'done' as 'done' | 'nothing' | 'failed');
   const steer = vi.fn(async (_sessionId: string, _text: string) => 'sent' as 'sent' | 'queued' | 'off' | 'refused' | 'failed');
-  const chats = vi.fn(async () => [] as Array<{ sessionId: string; title: string; working: boolean; approval: boolean; automation: 'Goal' | 'Loop' | null; own?: boolean; paused?: boolean }>);
+  const chats = vi.fn(async () => [] as Array<{ sessionId: string; title: string; working: boolean; approval: boolean; automation: 'Goal' | 'Loop' | null; own?: boolean; paused?: boolean; completedEnd?: number }>);
   const details = vi.fn(() => false);
   const lastAnswer = vi.fn(async (_id: string) => 'Latest recorded reply');
-  let messageId = 1000;
+  const completedAnswer = vi.fn(async (_id: string, _end: number): Promise<{ id: string; text: string } | null> => null);
+  let messageId = 1000, threadId = 2000;
   let polls = 0;
   const now = options.now ?? (() => Date.now());
   const replies: Record<string, (params: Record<string, any>) => TelegramReply> = {
     getMe: () => ({ ok: true, result: { username: 'cos_test_bot', is_bot: true } }),
     sendMessage: () => ({ ok: true, result: { message_id: ++messageId } }),
     answerCallbackQuery: () => ({ ok: true }),
-    editMessageText: () => ({ ok: true })
+    editMessageText: () => ({ ok: true }),
+    createForumTopic: () => ({ ok: true, result: { message_thread_id: ++threadId } })
   };
   const bot = createTelegram({
+    topicStore: options.topicState ? { initial: options.topicState.value, save: async state => { options.topicState!.value = structuredClone(state); } } : undefined,
     token: async () => token,
     link: () => link,
     saveLink: async next => { link = next; },
@@ -58,6 +61,7 @@ function fakeTelegram(options: { token?: string | null; link?: TelegramLink | nu
     details,
     chats,
     lastAnswer,
+    completedAnswer,
     deny,
     targets,
     act,
@@ -70,10 +74,10 @@ function fakeTelegram(options: { token?: string | null; link?: TelegramLink | nu
   const deliver = (reply: TelegramReply | Error) => { if (waiting && !batches.length) waiting(reply); else batches.push(reply); };
   const message = (from: number, text: string, extra: Record<string, unknown> = {}) => ({ update_id: update++, message: {
     message_id: update, date: Math.floor(now() / 1000), text, chat: { id: from, type: 'private' }, from: { id: from, username: from === ME ? 'me' : 'other' }, ...extra } });
-  const button = (from: number, data: string) => ({ update_id: update++, callback_query: { id: `q${update}`, data, from: { id: from },
-    message: { message_id: 55, chat: { id: ME }, text: 'A chat is waiting for you.' } } });
+  const button = (from: number, data: string, extra: Record<string, unknown> = {}) => ({ update_id: update++, callback_query: { id: `q${update}`, data, from: { id: from },
+    message: { message_id: 55, chat: { id: ME }, text: 'A chat is waiting for you.', ...extra } } });
   return {
-    bot, calls, logs, changes, deny, replies, targets, act, steer, chats, details, lastAnswer,
+    bot, calls, logs, changes, deny, replies, targets, act, steer, chats, details, lastAnswer, completedAnswer,
     /** The id Telegram gave the last message the bot sent. */
     get lastMessageId() { return messageId; },
     get link() { return link; },
@@ -192,10 +196,11 @@ describe('a linked bot', () => {
     telegram.bot.start();
     expect(await telegram.bot.send('A chat is waiting for you.', { sessionId: 's1', cardId: 'card-1' })).toBe(true);
     const [sent] = telegram.sent();
-    expect(sent).toMatchObject({ chat_id: ME, reply_markup: { inline_keyboard: [[{ text: 'Deny', callback_data: 'deny:1' }]] } });
+    expect(sent).toMatchObject({ chat_id: ME, reply_markup: { inline_keyboard: [[{ text: 'Deny', callback_data: expect.stringMatching(/^deny:/) }]] } });
     // Never an Allow button: that waits for its own security review (#1934).
     expect(JSON.stringify(sent)).not.toMatch(/allow/i);
-    telegram.queue(telegram.button(STRANGER, 'deny:1'), telegram.button(ME, 'deny:1'), telegram.button(ME, 'deny:1'));
+    const denyId = sent!.reply_markup.inline_keyboard[0][0].callback_data;
+    telegram.queue(telegram.button(STRANGER, denyId), telegram.button(ME, denyId), telegram.button(ME, denyId));
     await telegram.settled();
     expect(telegram.deny).toHaveBeenCalledOnce();
     expect(telegram.deny).toHaveBeenCalledWith('s1', 'card-1');
@@ -210,7 +215,7 @@ describe('a linked bot', () => {
     telegram.deny.mockResolvedValueOnce('already');
     telegram.bot.start();
     await telegram.bot.send('A chat is waiting for you.', { sessionId: 's1', cardId: 'card-1' });
-    telegram.queue(telegram.button(ME, 'deny:1'));
+    telegram.queue(telegram.button(ME, telegram.sent().at(-1)?.reply_markup.inline_keyboard[0][0].callback_data));
     await telegram.settled();
     expect(telegram.sent('answerCallbackQuery').map(call => call.text)).toEqual(['Already answered.']);
   });
@@ -544,4 +549,182 @@ it('forgets the notices of the old bot when a new token is accepted', async () =
   await telegram.settled();
   expect(telegram.act).not.toHaveBeenCalled();
   expect(telegram.sent().at(-1)?.text).toBe('This message has no chat attached or has expired. Use /chats, then choose a chat and reply to its card.');
+});
+
+
+describe('native private chat topics', () => {
+  const chat = (sessionId: string, extra: Record<string, unknown> = {}) => ({ sessionId, title: 'Private ' + sessionId, working: true, approval: false, automation: null, ...extra });
+  it('enables the sidebar explicitly, routes native messages, commands and notifications to the exact chat', async () => {
+    const topicState = { value: null as unknown };
+    const t = current = fakeTelegram({ link: linked(), topicState });
+    t.chats.mockResolvedValue([chat('a'), chat('b'), chat('worker', { own: false }), chat('idle', { working: false })]);
+    t.bot.start();
+    t.queue(t.message(ME, '/topics'));
+    await t.settled();
+    expect(t.sent('setMySettings')).toEqual([{ has_topics_enabled: true, has_topic_sidebar: true }]);
+    expect(t.sent('createForumTopic')).toEqual([{ chat_id: ME, name: '🟢 Chat 1' }, { chat_id: ME, name: '🟢 Chat 2' }]);
+    t.queue(t.message(ME, 'Do the tests', { message_thread_id: 2001 }), t.message(ME, '/stop', { message_thread_id: 2002 }),
+      t.message(ME, '/stop', { message_thread_id: 9999 }), t.message(STRANGER, 'bad', { message_thread_id: 2001 }));
+    await t.settled();
+    expect(t.steer).toHaveBeenCalledExactlyOnceWith('a', 'Do the tests');
+    expect(t.act).toHaveBeenCalledExactlyOnceWith('stop', 'b');
+    expect(t.targets).not.toHaveBeenCalled();
+    expect(t.sent().slice(-3)).toEqual([
+      expect.objectContaining({ message_thread_id: 2001, text: 'On its way to the chat.' }),
+      expect.objectContaining({ message_thread_id: 2002, text: 'Stopped.' }),
+      expect.objectContaining({ message_thread_id: 9999, text: expect.stringContaining('not linked') })
+    ]);
+    await t.bot.send('Finished', { sessionId: 'b' });
+    expect(t.sent().at(-1)).toMatchObject({ message_thread_id: 2002, text: 'Finished' });
+    t.queue(t.message(ME, '/topics'));
+    await t.settled();
+    expect(t.sent('createForumTopic')).toHaveLength(2);
+    t.details.mockReturnValue(true);
+    t.queue(t.message(ME, '/topics'));
+    await t.settled();
+    expect(t.sent('editForumTopic')).toEqual([
+      { chat_id: ME, message_thread_id: 2001, name: '🟢 Private a' },
+      { chat_id: ME, message_thread_id: 2002, name: '🟢 Private b' }
+    ]);
+    t.queue(t.message(ME, '/answer', { message_thread_id: 2001 }));
+    await t.settled();
+    expect(t.lastAnswer).toHaveBeenCalledExactlyOnceWith('a');
+    expect(t.sent().at(-1)).toMatchObject({ message_thread_id: 2001, text: expect.stringContaining('Latest recorded reply') });
+    t.details.mockReturnValue(false);
+    t.queue(t.message(ME, '/topics'), t.message(ME, '/answer', { message_thread_id: 2001 }));
+    await t.settled();
+    expect(t.sent('editForumTopic').slice(-2).map(x => x.name)).toEqual(['🟢 Chat 1', '🟢 Chat 2']);
+    expect(t.lastAnswer).toHaveBeenCalledTimes(1);
+  });
+
+  it('restores bindings after restart, rejects stale topics after relink, and stops routing when disabled', async () => {
+    const topicState = { value: null as unknown };
+    let t = current = fakeTelegram({ link: linked(), topicState });
+    t.chats.mockResolvedValue([chat('a')]);
+    t.bot.start();
+    t.queue(t.message(ME, '/topics'));
+    await t.settled();
+    t.bot.stop();
+    t = current = fakeTelegram({ link: linked(), topicState });
+    t.chats.mockResolvedValue([chat('a')]);
+    t.bot.start();
+    t.queue(t.message(ME, 'continue', { message_thread_id: 2001 }));
+    await t.settled();
+    expect(t.steer).toHaveBeenCalledExactlyOnceWith('a', 'continue');
+    expect(t.sent('createForumTopic')).toHaveLength(0);
+    t.queue(t.message(ME, '/topics off'), t.message(ME, '/stop', { message_thread_id: 2001 }));
+    await t.settled();
+    expect(t.act).not.toHaveBeenCalled();
+    t.queue(t.message(ME, '/topics'));
+    await t.settled();
+    expect(t.sent('createForumTopic')).toHaveLength(0);
+    t.bot.stop();
+    t = current = fakeTelegram({ link: { ...linked(), linkedAt: 2 }, topicState });
+    t.chats.mockResolvedValue([chat('a')]);
+    t.bot.start();
+    t.queue(t.message(ME, 'not my old topic', { message_thread_id: 2001 }));
+    await t.settled();
+    expect(t.steer).not.toHaveBeenCalled();
+  });
+
+  it('never retries an ambiguous create on restart and serializes simultaneous sends', async () => {
+    const topicState = { value: null as unknown };
+    let t = current = fakeTelegram({ link: linked(), topicState });
+    t.chats.mockResolvedValue([chat('a'), chat('b', { working: false })]);
+    t.replies.createForumTopic = () => ({ ok: false, error_code: 500 });
+    t.bot.start();
+    t.queue(t.message(ME, '/topics'));
+    await t.settled();
+    expect(t.sent('createForumTopic')).toHaveLength(1);
+    t.bot.stop();
+    t = current = fakeTelegram({ link: linked(), topicState });
+    t.chats.mockResolvedValue([chat('a'), chat('b', { working: false })]);
+    t.bot.start();
+    t.queue(t.message(ME, '/topics'));
+    await t.settled();
+    expect(t.sent('createForumTopic')).toHaveLength(0);
+    await Promise.all([t.bot.send('one', { sessionId: 'b' }), t.bot.send('two', { sessionId: 'b' })]);
+    expect(t.sent('createForumTopic')).toHaveLength(1);
+    expect(t.sent().slice(-2).map(x => x.message_thread_id)).toEqual([2001, 2001]);
+  });
+
+  it('mirrors only completed new answers, splits long text safely, and never repeats after restart', async () => {
+    let now = Date.now();
+    const topicState = { value: null as unknown };
+    let t = current = fakeTelegram({ link: linked(), topicState, now: () => now });
+    t.chats.mockResolvedValue([chat('a'), chat('b')]);
+    t.details.mockReturnValue(true);
+    t.bot.start();
+    t.queue(t.message(ME, '/topics'));
+    await t.settled();
+    const end = ++now;
+    const answer = 'x'.repeat(3899) + '😀' + 'y'.repeat(4000);
+    t.chats.mockResolvedValue([chat('a', { working: false, completedEnd: end }), chat('b')]);
+    // The final can be recorded after the completed boundary.
+    await t.bot.mirrorCompleted(['a']);
+    expect(t.completedAnswer).toHaveBeenCalledWith('a', end);
+    t.completedAnswer.mockResolvedValue({ id: 'answer-a', text: answer });
+    await Promise.all([t.bot.mirrorCompleted(['a']), t.bot.mirrorCompleted(['a'])]);
+    const sent = t.sent().filter(m => m.disable_notification);
+    expect(sent.map(m => m.text).join('')).toBe(answer);
+    expect(sent.every(m => m.message_thread_id === 2001 && m.text.length <= 3900)).toBe(true);
+    expect(sent[0]!.text.endsWith('x')).toBe(true);
+    t.bot.stop();
+    t = current = fakeTelegram({ link: linked(), topicState, now: () => now });
+    t.details.mockReturnValue(true);
+    t.chats.mockResolvedValue([chat('a', { working: false, completedEnd: end })]);
+    t.completedAnswer.mockResolvedValue({ id: 'answer-a', text: answer });
+    t.bot.start();
+    await t.bot.mirrorCompleted(['a']);
+    expect(t.completedAnswer).not.toHaveBeenCalled();
+    expect(t.sent()).toHaveLength(0);
+    // Turning details off advances the checkpoint without ever reading the answer.
+    t.details.mockReturnValue(false);
+    t.chats.mockResolvedValue([chat('a', { working: false, completedEnd: ++now })]);
+    await t.bot.mirrorCompleted(['a']);
+    t.details.mockReturnValue(true);
+    await t.bot.mirrorCompleted(['a']);
+    expect(t.completedAnswer).not.toHaveBeenCalled();
+    expect(t.sent()).toHaveLength(0);
+  });
+
+  it('does not retry a possibly delivered answer after a transport failure', async () => {
+    let now = Date.now();
+    const topicState = { value: null as unknown };
+    const t = current = fakeTelegram({ link: linked(), topicState, now: () => now });
+    t.details.mockReturnValue(true);
+    t.chats.mockResolvedValue([chat('a')]);
+    t.bot.start();
+    t.queue(t.message(ME, '/topics'));
+    await t.settled();
+    t.chats.mockResolvedValue([chat('a', { working: false, completedEnd: ++now })]);
+    t.completedAnswer.mockResolvedValue({ id: 'answer-a', text: 'completed text' });
+    t.replies.sendMessage = () => ({ ok: false, error_code: 500 });
+    await t.bot.mirrorCompleted(['a']);
+    await t.bot.mirrorCompleted(['a']);
+    expect(t.sent().filter(m => m.disable_notification)).toHaveLength(1);
+    expect(t.logs).toContain('telegram: answer mirror incomplete; use /answer to retrieve it again');
+  });
+
+  it('rejects callbacks copied to another topic, expired approval buttons and worker reassignment', async () => {
+    const topicState = { value: null as unknown };
+    const t = current = fakeTelegram({ link: linked(), topicState });
+    t.chats.mockResolvedValue([chat('a'), chat('b')]);
+    t.bot.start();
+    t.queue(t.message(ME, '/topics'), t.message(ME, '/status', { message_thread_id: 2001 }));
+    await t.settled();
+    const stop = t.sent().at(-1)?.reply_markup.inline_keyboard[0][0].callback_data;
+    t.queue(t.button(ME, stop, { message_thread_id: 2002 }), t.button(ME, stop, { message_thread_id: 2001 }));
+    await t.settled();
+    expect(t.act).toHaveBeenCalledExactlyOnceWith('stop', 'a');
+    await t.bot.send('Needs you', { sessionId: 'a', cardId: 'card' });
+    const deny = t.sent().at(-1)?.reply_markup.inline_keyboard[0][0].callback_data;
+    t.queue(t.button(ME, deny, { message_thread_id: 2002 }), t.button(ME, deny, { message_thread_id: 2001 }));
+    await t.settled();
+    expect(t.deny).toHaveBeenCalledExactlyOnceWith('a', 'card');
+    t.chats.mockResolvedValue([chat('a', { own: false })]);
+    t.queue(t.message(ME, 'do not send', { message_thread_id: 2001 }));
+    await t.settled();
+    expect(t.steer).not.toHaveBeenCalled();
+  });
 });

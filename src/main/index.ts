@@ -36,7 +36,7 @@ import { unifiedExecManager } from './codex/manager.js';
 import { workspaceTerminalsExited } from './workspace-terminal.js';
 import { getSecret, initSecretsPath, keychainReadPending } from './secrets.js';
 import { installPhonePush, pushToPhone } from './phone-push.js';
-import { noteAutomationChanged, startTelegram, stopTelegram, telegramDestination } from './telegram-app.js';
+import { noteAutomationChanged, noteTelegramSessionChange, startTelegram, stopTelegram, telegramDestination } from './telegram-app.js';
 import { statusChatsFrom } from './telegram-status.js';
 import { approvalCardView, requestApprovalAnswer } from './approval-wait.js';
 import { createSoundReadiness, installSoundCues, soundCue, soundQuietHours } from './sound-cues.js';
@@ -47,7 +47,7 @@ import { executableFingerprint, initKeychainNotice } from './keychain-notice.js'
 import { pluginManager } from './plugins/manager.js';
 import { onSessionAutomationChange, sessionActivityExpiresAt, sessionControlsFor, sessionHoldsTurn, setBrowserOpener, setBrowserWorkArea, setSessionAutomation, shutdownBridge, startBridge, stopSessionTurn } from './bridge.js';
 import { setStuckNotifier } from './stuck-notice.js';
-import { flushSessions, getSession, getSessionOrNullIfMissing, initSessionStore, listSessions, readRecentEvents, setRecordingStorageLimit } from './session/store.js';
+import { flushSessions, getSession, getSessionOrNullIfMissing, initSessionStore, listSessions, readCompletedFinal, readRecentEvents, setRecordingStorageLimit } from './session/store.js';
 import { runDueSchedules, safeFailureReason, type RunnerDeps } from './scheduled-runs.js';
 import { deliveryProof, enqueueInput, listInputs } from './session/input.js';
 import { createTurnNotifier } from './turn-notifications.js';
@@ -595,6 +595,17 @@ void app.whenReady().then(async () => {
       const [answer] = await readRecentEvents(id, 1, { kinds: ['assistant_message'], acceptEvent: event => event.kind === 'assistant_message' && event.final && !event.retracted });
       return answer?.kind === 'assistant_message' ? answer.message.text : null;
     },
+    completedAnswer: async (id, end) => {
+      const session = await getSession(id);
+      if (!session?.conversationId || session.activeTurnId || session.lastTurnOutcome !== 'completed' || session.lastTurnEndAt !== end ||
+          session.origin?.kind === 'worker' || session.origin?.kind === 'helper') return null;
+      const answer = await readCompletedFinal(id, session.conversationId);
+      const current = await getSession(id);
+      if (!answer || current?.conversationId !== session.conversationId || current.activeTurnId ||
+          current.lastTurnOutcome !== 'completed' || current.lastTurnEndAt !== end ||
+          current.origin?.kind === 'worker' || current.origin?.kind === 'helper') return null;
+      return { id: answer.messageId, text: answer.text };
+    },
     chats: async () => statusChatsFrom(await listSessions(),
       { goal: goalSwitchFor, card: approvalCardView, activityExpiresAt: sessionActivityExpiresAt,
         held: sessionHoldsTurn }, Date.now()),
@@ -677,7 +688,11 @@ void app.whenReady().then(async () => {
     }
   });
   turnNotifier.seed(await listSessions().catch(() => []));
-  onSessionChange(change => void turnNotifier.handle(change.sessionIds ?? []));
+  onSessionChange(change => {
+    const ids = change.sessionIds ?? [];
+    void turnNotifier.handle(ids);
+    noteTelegramSessionChange(ids);
+  });
   // #1826: scheduled runs. Checked every 30 s and right after the computer wakes; a run missed
   // while it slept or the app was closed goes out once, labelled late.
   const scheduleDeps: RunnerDeps = {

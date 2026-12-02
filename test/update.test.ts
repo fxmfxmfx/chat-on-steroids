@@ -168,6 +168,8 @@ async function asPlatform(platform: string, appImage: string | undefined, run: (
 }
 
 beforeEach(() => {
+  // Test the selected installation shape, not the launcher that invoked Vitest.
+  vi.stubEnv('COS_GUIX_MANAGED', undefined);
   userData = mkdtempSync(path.join(tmpdir(), 'cos-update-'));
   packaged = true;
   spawned.length = 0;

@@ -2971,21 +2971,22 @@ async function turnNoPageHolds(sessionId: string, conversationId: string, turnId
 }
 export async function stopSessionTurn(sessionId: string, expectedTurnId: string,
   /** `from` names who sent a person's Stop (the app or the control API), for the log (#1882). */
-  options: { rotation?: boolean; from?: string; expectedConversationId?: string } = {}): Promise<SessionControlsView> {
+  options: { rotation?: boolean; from?: string; expectedConversationId?: string; current?: () => boolean } = {}): Promise<SessionControlsView> {
   const id = await controlledConversation(sessionId);
+  if (options.expectedConversationId !== undefined && options.expectedConversationId !== id || options.current && !options.current()) throw new Error('active_turn_changed');
   const assertCurrent = async () => {
     const latest = await getSession(sessionId);
     if (latest?.conversationId !== id || latest.activeTurnId !== expectedTurnId || !expectedTurnId ||
-        await conversationWasSuperseded(id) || await stoppableTurn(sessionId) !== expectedTurnId) throw new Error('active_turn_changed');
+        await conversationWasSuperseded(id) || await stoppableTurn(sessionId) !== expectedTurnId || options.current && !options.current()) throw new Error('active_turn_changed');
   };
   // A Stop shown for another chat than the session's now (a Compact & Resume moved it) is not this chat's to end.
-  if (!options.rotation && (options.expectedConversationId === undefined || options.expectedConversationId === id) &&
+  if (!options.rotation &&
       await turnNoPageHolds(sessionId, id, expectedTurnId)) {
     // The record holds a turn open that no page runs or holds, and none reports this chat: ChatGPT cannot be
     // asked to stop anything, and nothing else would ever end it (#2284). The person's Stop ends it in the record.
     const before = await sessionControlsFor(sessionId);
     if (await endUnreachableTurn(sessionId, id, expectedTurnId, 'the person stopped this turn; no browser page held the chat',
-        () => chatHolders(id).length === 0 && runningToolCalls(id) === 0)) {
+        () => chatHolders(id).length === 0 && runningToolCalls(id) === 0 && (!options.current || options.current()))) {
       await endOwnWorkAfterStop(sessionId, expectedTurnId, before, options.from ?? 'the app');
       logInfo(`bridge: Stop for turn ${expectedTurnId} in ${id} ended it in the record: no browser page held the chat`);
       changed();
@@ -3011,7 +3012,7 @@ export async function stopSessionTurn(sessionId: string, expectedTurnId: string,
       logInfo(`turn rotation: ${id} — the person stopped turn ${expectedTurnId}; the fresh turn the app was starting is cancelled`);
       if (!cleared) logWarn(`turn rotation: ${id} — the cancelled fresh turn could not be saved; a restart within ${Math.round(FENCE_MS / 1000)} s could still continue after the person's Stop`);
     }
-    await setSessionAutomation(sessionId, 'off', undefined, `a Stop sent by ${options.from ?? 'the app'}`);
+    await setSessionAutomation(sessionId, 'off', undefined, `a Stop sent by ${options.from ?? 'the app'}`, { conversationId: id, current: options.current ?? (() => true) });
     await assertCurrent();
     if (continuationForSession(sessionId)) { await cancelResumeNow(sessionId); await assertCurrent(); }
   }
@@ -3021,6 +3022,7 @@ export async function stopSessionTurn(sessionId: string, expectedTurnId: string,
   // a running turn always goes through ChatGPT's own Stop. Read right before queuing: activity can
   // end while automation and the anchor are settled above (CodeRabbit).
   const atQueue = await sessionControlsFor(sessionId);
+  if (atQueue.conversationId !== id || options.current && !options.current()) throw new Error('active_turn_changed');
   // A pending Stop makes the turn read as active, so a repeated Stop keeps the first one's marker.
   const pendingHeld = commands.some(entry => entry.spec.type === 'stop' && entry.spec.sessionId === sessionId &&
     entry.spec.turnId === expectedTurnId && entry.spec.held === true);
@@ -3232,8 +3234,9 @@ function retryWaitingTabReleases(conversationId?: string): void {
 }
 export async function setSessionAutomation(sessionId: string, automation: SessionControlsView['automation'], afterTurn?: boolean,
   /** Who changed it, for the log (#1882). */
-  from?: string): Promise<SessionControlsView> {
+  from?: string, guard?: { conversationId: string; current(): boolean }): Promise<SessionControlsView> {
   const id = await controlledConversation(sessionId);
+  if (guard && (guard.conversationId !== id || !guard.current())) throw new Error('conversation_changed');
   if (automation !== 'off' && goalBlockReason(id)) throw new Error(goalWorkerChat(id) ? 'worker_goal_disabled' : 'chat_blocked');
   const mode = automation === 'off' ? goalSwitchFor(id).mode : automation;
   const wasOn = goalSwitchFor(id).enabled;

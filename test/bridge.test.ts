@@ -19722,6 +19722,8 @@ describe('app requests to stop one exact active turn', () => {
     const conversationId = 'e3333333-aaaa-4bbb-8ccc-111111111111';
     const sessionId = await active(conversationId);
     await expect(stopSessionTurn(sessionId, 'wrong-turn')).rejects.toThrow('active_turn_changed');
+    await expect(stopSessionTurn(sessionId, 'stop-turn-one', { expectedConversationId: 'old-conversation' })).rejects.toThrow('active_turn_changed');
+    expect((await request('GET', '/status')).body.stopTurns).toEqual([]);
     await stopSessionTurn(sessionId, 'stop-turn-one');
     const command = (await request('GET', '/status')).body.stopTurns[0];
     await request('POST', '/events', { body: { conversationId, events: [

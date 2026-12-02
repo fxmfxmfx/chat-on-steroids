@@ -16,7 +16,7 @@ vi.mock('../src/main/secrets.js', () => ({
 }));
 
 const { flushDurable, initDurableStore, readDurable, resetDurableForTests, writeDurableNow } = await import('../src/main/durable.js');
-const { resetTelegramForTests, startTelegram, telegramDestination, syncTelegramTopics } = await import('../src/main/telegram-app.js');
+const { resetTelegramForTests, startTelegram, telegramDestination } = await import('../src/main/telegram-app.js');
 const { makeTempDir, removeTempDir } = await import('./helpers.js');
 
 const ME = 4242;
@@ -40,7 +40,7 @@ function fakeTelegram() {
   const sent: Array<{ text: string; reply_markup?: unknown; message_thread_id?: number }> = [];
   const pending: unknown[][] = [];
   let release: (() => void) | null = null;
-  let update = 1, messageId = 500;
+  let update = 1, messageId = 500, threadId = 800;
   const fetch = vi.fn(async (url: string, init: { body: string; signal?: AbortSignal }) => {
     const method = url.split('/').at(-1)!;
     const params = JSON.parse(init.body) as Record<string, any>;
@@ -52,24 +52,23 @@ function fakeTelegram() {
       });
       return reply({ ok: true, result: pending.shift() ?? [] });
     }
-    if (method === 'getMe') return reply({ ok: true, result: { has_topics_enabled: true } });
-    if (method === 'createForumTopic') return reply({ ok: true, result: { message_thread_id: 42 } });
     if (method === 'sendMessage') { sent.push({ text: params.text, reply_markup: params.reply_markup, message_thread_id: params.message_thread_id }); return reply({ ok: true, result: { message_id: ++messageId } }); }
+    if (method === 'createForumTopic') return reply({ ok: true, result: { message_thread_id: ++threadId } });
     return reply({ ok: true });
   });
   return {
     fetch, sent,
     get lastMessageId() { return messageId; },
-    say(text: string, replyTo?: number, threadId?: number) {
+    say(text: string, replyTo?: number, thread?: number) {
       pending.push([{ update_id: update++, message: { message_id: 9000 + update, date: Math.floor(Date.now() / 1000), text,
-        chat: { id: ME, type: 'private' }, from: { id: ME, username: 'me' }, ...(replyTo ? { reply_to_message: { message_id: replyTo } } : {}), ...(threadId ? { message_thread_id: threadId } : {}) } }]);
+        chat: { id: ME, type: 'private' }, from: { id: ME, username: 'me' }, ...(replyTo ? { reply_to_message: { message_id: replyTo } } : {}), ...(thread ? { message_thread_id: thread } : {}) } }]);
       const go = release; release = null; go?.();
     }
   };
 }
 
 function start(telegram: ReturnType<typeof fakeTelegram>, chats: Array<{ sessionId: string; automation: 'Goal' | 'Loop' | null; working?: boolean; own?: boolean }>,
-  options: { setAutomation?: (sessionId: string, on: boolean) => Promise<boolean>; topics?: boolean } = {}) {
+  options: { setAutomation?: (sessionId: string, on: boolean) => Promise<boolean> } = {}) {
   const setAutomation = vi.fn(options.setAutomation ?? (async (sessionId: string, on: boolean) => {
     const chat = chats.find(row => row.sessionId === sessionId)!;
     chat.automation = on ? 'Goal' : null;
@@ -82,8 +81,7 @@ function start(telegram: ReturnType<typeof fakeTelegram>, chats: Array<{ session
     log: () => undefined,
     mainText: source => source,
     chats: async () => chats.map(chat => ({ title: chat.sessionId, approval: false, working: chat.working ?? false, ...chat })),
-    details: () => !!options.topics,
-    ...(options.topics ? { topicEvents: async () => [], topicHistory: async () => [] } : {}),
+    details: () => false,
     lastAnswer: async () => null,
     deny: async () => 'denied',
     stop,
@@ -91,25 +89,6 @@ function start(telegram: ReturnType<typeof fakeTelegram>, chats: Array<{ session
     steer
   }).then(() => ({ setAutomation, steer, stop }));
 }
-
-it('persists native topic routing through the actual app durable store and restores it after restart', async () => {
-  const chats = [{ sessionId: 'chat-a', automation: null, working: true }];
-  let telegram = fakeTelegram();
-  await start(telegram, chats, { topics: true });
-  telegram.say('/topics');
-  await vi.waitFor(async () => expect(await readDurable('telegram-topics')).toMatchObject({
-    enabled: true, bindings: [{ sessionId: 'chat-a', threadId: 42 }]
-  }));
-  resetTelegramForTests();
-  telegram = fakeTelegram();
-  const app = await start(telegram, chats, { topics: true });
-  syncTelegramTopics(['chat-a']);
-  telegram.say('Continue from phone', undefined, 42);
-  await vi.waitFor(() => expect(app.steer).toHaveBeenCalledWith('chat-a', 'Continue from phone'));
-  expect(await telegramDestination()!.send('Finished', { sessionId: 'chat-a' })).toBe(true);
-  expect(telegram.sent.at(-1)).toMatchObject({ text: 'Finished', message_thread_id: 42 });
-  expect(telegram.fetch.mock.calls.some(([url]) => url.endsWith('/createForumTopic'))).toBe(false);
-});
 
 // Phase 2 (2026-10-31): /resume brings back only what /pause turned off from Telegram, also after a restart.
 it('resumes only a chat paused from Telegram, after a restart too, and never one turned back on in the app', async () => {
@@ -235,4 +214,26 @@ it('keeps the pause marker the person ended in the app while another pause was s
   await vi.waitFor(() => expect(telegram.sent.at(-1)?.text).toBe('Resumed.'), { timeout: 5_000, interval: 10 });
   expect(app.setAutomation).toHaveBeenCalledTimes(1);
   expect(app.setAutomation).toHaveBeenCalledWith('chat-a', true);
+});
+
+
+it('persists native topic identity through an actual durable-store reload', async () => {
+  const chats = [{ sessionId: 'native-a', automation: null, working: true }];
+  let telegram = fakeTelegram();
+  await start(telegram, chats);
+  telegram.say('/topics');
+  await vi.waitFor(async () => expect(await readDurable('telegram-topics')).toMatchObject({
+    enabled: true, rows: [expect.objectContaining({ sessionId: 'native-a', thread: 801 })]
+  }), { timeout: 5000, interval: 10 });
+  resetTelegramForTests();
+  await flushDurable();
+  resetDurableForTests();
+  initDurableStore(directory);
+  telegram = fakeTelegram();
+  const app = await start(telegram, chats);
+  telegram.say('continue after restart', undefined, 801);
+  await vi.waitFor(() => expect(app.steer).toHaveBeenCalledExactlyOnceWith('native-a', 'continue after restart'), { timeout: 5000, interval: 10 });
+  expect(await telegramDestination()!.send('Finished', { sessionId: 'native-a' })).toBe(true);
+  expect(telegram.sent.at(-1)).toMatchObject({ text: 'Finished', message_thread_id: 801 });
+  expect(telegram.fetch.mock.calls.some(([url]) => url.endsWith('/createForumTopic'))).toBe(false);
 });

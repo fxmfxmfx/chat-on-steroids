@@ -1,4 +1,4 @@
-import { readFile, writeFile, rm } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { stageFirefoxExtension } from './stage-firefox-extension.mjs';
@@ -11,6 +11,6 @@ const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
 manifest.browser_specific_settings.gecko.id = 'companion-node@fxmfxmfx.github.com';
 delete manifest.browser_specific_settings.gecko.update_url;
 await writeFile(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
-// A developer's ignored stamp can describe an older local AppImage, not these files.
-await rm(path.join(target, 'build-stamp.txt'), { force: true });
+// stageFirefoxExtension recomputes the canonical source stamp; keep it so the
+// Node bridge can verify the exact shared runtime. Gecko manifest deltas are expected.
 console.log('Node companion staged: release/firefox-node (unsigned; load temporarily or sign for persistent install)');

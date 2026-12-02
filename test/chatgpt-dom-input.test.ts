@@ -1441,6 +1441,83 @@ function upload() {
   return input;
 }
 describe('native image readiness', () => {
+  it.each(['same draft', 'collision rename', 'duplicate screenshot names', 'edited draft', 'trusted edit', 'extra file', 'navigation'])('checks the exact two-file draft after an upload remount (%s)', async scenario => {
+    const input = upload(); input.accept = '';
+    let trustedInput!: EventListener;
+    const nativeAdd = document.addEventListener.bind(document);
+    document.addEventListener = ((type: string, listener: EventListener, options: boolean) => {
+      if (type === 'input' && options === true) trustedInput = listener;
+      nativeAdd(type, listener, options);
+    }) as typeof document.addEventListener;
+    let current = true;
+    const onTarget = () => current;
+    const draft = api.captureComposerDraft('Exact app prompt', onTarget);
+    const files = [scenario === 'duplicate screenshot names' ? 'second.png' : 'first.png', 'second.png']
+      .map(name => new dom.window.File(['bytes'], name, { type: 'image/png' }));
+    const authorize = vi.fn(async () => true);
+    const clicked = vi.fn(() => { user('Exact app prompt'); box.replaceChildren(); });
+    input.addEventListener('change', () => {
+      const old = document.querySelector('form')!;
+      const next = old.cloneNode(true) as HTMLFormElement;
+      box = next.querySelector('#prompt-textarea')!;
+      if (scenario === 'edited draft') box.textContent = 'Personal draft';
+      next.querySelector('[data-testid="send-button"]')!.addEventListener('click', clicked);
+      const names = [files[0]!.name, ['collision rename', 'duplicate screenshot names'].includes(scenario) ? 'second(1).png' : files[1]!.name];
+      if (scenario === 'extra file') names.push('personal.png');
+      for (const name of names) {
+        const tile = document.createElement('button');
+        tile.setAttribute('aria-label', `Remove file: ${name}`);
+        next.append(tile);
+      }
+      old.replaceWith(next);
+      if (scenario === 'trusted edit') trustedInput({ isTrusted: true, target: box } as unknown as Event);
+      if (scenario === 'navigation') current = false;
+    });
+    try {
+      const delivery = api.uploadImages([], onTarget, draft, files)
+        .then(ready => ready && draft.current() && api.send({ beforeSend: authorize }));
+      await vi.advanceTimersByTimeAsync(600000);
+      const accepted = ['same draft', 'collision rename', 'duplicate screenshot names'].includes(scenario);
+      await expect(delivery).resolves.toBe(accepted);
+      expect(authorize).toHaveBeenCalledTimes(Number(accepted));
+      expect(clicked).toHaveBeenCalledTimes(Number(accepted));
+      if (!accepted) expect(box.textContent).toBe(scenario === 'edited draft' ? 'Personal draft' : 'Exact app prompt');
+    } finally { draft.dispose(); }
+  });
+
+  it('revokes an uploaded draft if its editor moves away from the verified attachment controls', async () => {
+    const input = upload();
+    const draft = api.captureComposerDraft('Exact app prompt');
+    input.addEventListener('change', () => {
+      const tile = document.createElement('button');
+      tile.setAttribute('aria-label', 'Remove file: app.webp');
+      input.form!.append(tile);
+    });
+    try {
+      expect(await api.uploadImages([{ name: 'app.webp', dataUrl: 'data:image/webp;base64,YQ==' }], () => true, draft)).toBe(true);
+      const form = document.createElement('form');
+      form.append(box, button);
+      document.body.append(form);
+      expect(draft.current()).toBe(false);
+    } finally { draft.dispose(); }
+  });
+
+  it('uses the live upload input if the composer remounts while file bytes are in transit', async () => {
+    const draft = api.captureComposerDraft('Exact app prompt');
+    const next = box.cloneNode(true) as HTMLElement;
+    box.replaceWith(next);
+    const input = upload();
+    input.addEventListener('change', () => {
+      const tile = document.createElement('button');
+      tile.setAttribute('aria-label', 'Remove file: app.webp');
+      input.form!.append(tile);
+    });
+    try {
+      expect(await api.uploadImages([{ name: 'app.webp', dataUrl: 'data:image/webp;base64,YQ==' }], () => true, draft)).toBe(true);
+      expect(draft.current()).toBe(true);
+    } finally { draft.dispose(); }
+  });
+
   it.each(['wrong filename', 'multiple actions', 'outside attachments'])('rejects a shell attachment lookalike: %s', variant => {
     const holder = document.createElement('div'); holder.setAttribute('data-composer-attachments', '');
     holder.innerHTML = '<div role="button" aria-label="app.webp"><img alt="app.webp"><button aria-label="Remover app.webp"></button></div>';

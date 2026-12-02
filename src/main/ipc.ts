@@ -4,7 +4,6 @@ import { onChatsAtOnceChange, resumeAutomaticSends } from './chats-at-once.js';
 import { MAX_CHAT_STYLE_CHARS } from '../shared/chat-style.js';
 import { registerWorkspaceTerminalIpc } from './workspace-terminal-ipc.js';
 import { forgetSurfaceTokens } from './mcp/persistent-paths.js';
-import { firefoxAddonUrl } from '../shared/firefox-addon.js';
 import { approvalCardView, requestApprovalAnswer } from './approval-wait.js';
 import { registerDictationIpc } from './dictation.js';
 import { CONNECTOR_SUFFIX_MAX, CONNECTOR_SUFFIX_PATTERN } from '../shared/connector-names.js';
@@ -47,7 +46,7 @@ import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { isValidTopic, normalizeServer, testPhonePush } from './phone-push.js';
-import { connectTelegram, disconnectTelegram, onTelegramChange, telegramView, testTelegram } from './telegram-app.js';
+import { connectTelegram, disableTelegramTopics, disconnectTelegram, onTelegramChange, telegramView, testTelegram } from './telegram-app.js';
 
 import { DEFAULT_PHONE_PUSH, type PhonePushSettings } from '../shared/phone-push.js';
 import { retryGoalBrowserHelper } from './goal.js';
@@ -144,8 +143,8 @@ import {
   browserPickupContext,
   notifyBrowserActivity
 } from './bridge.js';
-import { extensionDir } from './extension-path.js';
-import { APP_VERSION, extensionDownloadUrl } from './version.js';
+import { extensionDir, shippedExtensionArchive } from './extension-path.js';
+import { APP_VERSION } from './version.js';
 import {
   deleteSession,
   clearImageStorage,
@@ -825,20 +824,25 @@ export function personsMessage(entry: InputEntry): boolean {
     (entry.authoredSource ?? 'text') !== 'none';
 }
 
+// The mobile attachment staging path must preserve the same renderer's live drafts.
+const draftAttachments = new WeakMap<IpcMainInvokeEvent['sender'], Set<string>>();
+export function rendererRetainsDraftAttachment(owner: IpcMainInvokeEvent['sender'] | undefined, id: string): boolean {
+  return !!owner && draftAttachments.get(owner)?.has(id) === true;
+}
+
 export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall: () => void): void {
   registerWorkspaceTerminalIpc(getWindow);
   registerAgentOutputIpc(getWindow);
   registerDictationIpc(getWindow);
   // The renderer owns the live draft references; the outbox owns admitted input.
   // Look up the latest draft references at prune time, including after a native picker or SFTP wait.
-  const draftAttachments = new WeakMap<IpcMainInvokeEvent['sender'], Set<string>>();
   handle('sessions:retainDraftAttachments', async (payload, event) => {
     const { ids } = z.object({ ids: z.array(z.string().uuid()).max(20_000) }).strict().parse(payload);
     draftAttachments.set(event.sender, new Set(ids));
   });
   const attachmentRetention = async (event: IpcMainInvokeEvent) => {
     await listInputs(); // Load durable input before entering the staging lock.
-    return { has: (id: string) => outboxRetainsAttachment(id) || draftAttachments.get(event?.sender)?.has(id) === true };
+    return { has: (id: string) => outboxRetainsAttachment(id) || rendererRetainsDraftAttachment(event?.sender, id) };
   };
   const stageFiles = async (sources: AttachmentSource[], event: IpcMainInvokeEvent) =>
     stageInputAttachments(sources, await attachmentRetention(event));
@@ -968,6 +972,8 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       else if (!config.goal.impulseMinutes && (proposed.goal.impulseMinutes ?? 0) > 0) await cancelFinishInputs(true);
       return proposed;
     }, async (published, previous) => {
+      if ((previous.ui.phonePush?.includeDetails ?? DEFAULT_PHONE_PUSH.includeDetails) !==
+          (published.ui.phonePush?.includeDetails ?? DEFAULT_PHONE_PUSH.includeDetails)) await disableTelegramTopics();
       if (!published.sessions.checkWebChatTitles || published.ui.chatBrowser !== previous.ui.chatBrowser) cancelWebChatTitleCheck();
       if (previous.ui.finishTool && !published.ui.finishTool) await cancelFinishInputs(false);
       else if ((previous.goal.impulseMinutes ?? 0) > 0 && !published.goal.impulseMinutes) await cancelFinishInputs(true);
@@ -2124,9 +2130,10 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       await openInPreferredBrowser('https://chatgpt.com/', { browser, reveal: true });
       return true;
     }
-    // Firefox installs the signed add-on from its release download; it asks before adding it.
+    // This fork does not ship a Mozilla-signed add-on. Never direct the user
+    // to upstream's signed package with the same version but different code.
     if (browser === 'firefox') {
-      await openInPreferredBrowser(firefoxAddonUrl(APP_VERSION), { browser, reveal: true });
+      await openInPreferredBrowser('https://github.com/whenyoufind/chat-on-steroids#matching-fork-extension', { browser, reveal: true });
       return true;
     }
     // A browser opens its own internal pages only from its address bar: given on the command line,
@@ -2650,9 +2657,13 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   handle('bridge:diagnostics', async () => companionDiagnostics());
 
   handle('bridge:downloadExtension', async () => {
-    // This is a recovery path for the extension bundled with *this installed app*. Never use
-    // releases/latest here: an old app must not fetch a newer extension with a newer protocol.
-    await shell.openExternal(extensionDownloadUrl(app.getVersion()));
+    const bytes = shippedExtensionArchive();
+    const options: Electron.SaveDialogOptions = { ...dialogLabel('Download extension ZIP'), defaultPath: 'Chat-On-Steroids-Fork-Extension.zip',
+      filters: [{ name: mainText('Download extension ZIP'), extensions: ['zip'] }] };
+    const owner = getWindow();
+    const chosen = owner && !owner.isDestroyed() ? await dialog.showSaveDialog(owner, options) : await dialog.showSaveDialog(options);
+    if (chosen.canceled || !chosen.filePath) return false;
+    await fs.writeFile(chosen.filePath, bytes);
     return true;
   });
 

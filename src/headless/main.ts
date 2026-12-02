@@ -9,8 +9,8 @@ import { initSecretsPath, setSecret, getSecret, storedSecretsUnreadable } from '
 import { enableNodeWorkspaceSettings, initBrowserWorkspace } from '../main/browser-workspace.js';
 import { approveFolder, onApprovedFoldersChange } from '../main/approved-folders.js';
 import { initDurableStore, readDurable, writeDurableNow, writeDurableSoon, flushDurable } from '../main/durable.js';
-import { initSessionStore, flushSessions, getSessionOrNullIfMissing, setRecordingStorageLimit } from '../main/session/store.js';
-import { flushRecorder, setAgentBinder, setAgentConversationLookup, queueDeterministicAttributionRepair } from '../main/session/recorder.js';
+import { initSessionStore, flushSessions, getSessionOrNullIfMissing, getSession, listSessions, readRecentEvents, setRecordingStorageLimit } from '../main/session/store.js';
+import { flushRecorder, setAgentBinder, setAgentConversationLookup, queueDeterministicAttributionRepair, onSessionChange } from '../main/session/recorder.js';
 import { initConnectorProofPath, loadConnectorProof, notePluginInstalled } from '../main/connector-proof.js';
 import { initBrowserProofPath, loadBrowserProof } from '../main/browser-proof.js';
 import { initWorkerArchivePath, loadWorkerArchive, queueWorkerArchives, WORKER_ARCHIVE_AFTER_FINISH_MS } from '../main/worker-archive.js';
@@ -25,9 +25,9 @@ import { restoreBlockedChats } from '../main/session/blocked-chats.js';
 import { restoreTrustedChats } from '../main/session/trusted-chats.js';
 import { restoreRouteHold } from '../main/tunnel/route-settle.js';
 import { openInPreferredBrowser } from '../main/browser.js';
-import { startBridge, shutdownBridge, setBrowserOpener } from '../main/bridge.js';
+import { startBridge, shutdownBridge, setBrowserOpener, publishRecoveredResume } from '../main/bridge.js';
 import { wakeBrowserWork } from '../main/browser-wake.js';
-import { connect, getStatus, onStatusChange, shutdownConnection } from '../main/connection.js';
+import { connect, getStatus, onStatusChange, shutdownConnection, setConnectionLossNotifier } from '../main/connection.js';
 import { initControlApiPath, startControlApi, shutdownControlApi } from '../main/control-api.js';
 import { startAgentRuntimeGc, stopAgentRuntimeGc } from '../main/runtime-gc.js';
 import { restoreManagedWorktrees } from '../main/worktrees/index.js';
@@ -36,7 +36,7 @@ import { agentConversation, bindConversation, archiveWorkerAssignments, managedW
   onRetiredWorkersPersistNow, restoreRetiredWorkers, restoreSwarm, snapshotSwarm, snapshotRetiredWorkers,
   pauseSwarmForDisable, repairPrimeConversationAfterRecovery, primeFleetIn, reconcileAgentRequestOwners,
   type SwarmSnapshot, type RetiredWorkersSnapshot } from '../main/agents.js';
-import { restoreGoalObjectives, restoreGoalSwitches, restoreGoalOutcomes, restoreGoalReplies, restoreGoalHelperSize,
+import { goalSwitchEnabledFor, restoreGoalObjectives, restoreGoalSwitches, restoreGoalOutcomes, restoreGoalReplies, restoreGoalHelperSize,
   GOAL_OBJECTIVES_STATE, GOAL_SWITCHES_STATE, GOAL_OUTCOMES_STATE, GOAL_REPLIES_STATE, GOAL_HELPER_SIZE_STATE,
   type GoalObjectivesSnapshot, type GoalSwitchesSnapshot, type GoalOutcomesSnapshot, type GoalRepliesSnapshot } from '../main/goal.js';
 import { CONTINUATIONS_STATE, restoreContinuations, setContinuationRecoveryHooks, type ContinuationSnapshot } from '../main/session/continuation.js';
@@ -51,12 +51,25 @@ import { initLogFile, logInfo, logWarn, logError, flushLogBeforeExit } from '../
 import { DEFAULT_RECORDING_STORAGE_GIB } from '../shared/session.js';
 import { setupApiKeySlot } from '../shared/setup-profile.js';
 import { TUNNEL_ID_PATTERN } from '../main/tunnel/index.js';
+import { startTelegramRuntime } from '../main/telegram-runtime.js';
+import { connectTelegram, disconnectTelegram, telegramView, stopTelegram, noteTelegramSessionChange, telegramDestination } from '../main/telegram-app.js';
+import { DEFAULT_PHONE_PUSH, installPhonePush, pushToPhone } from '../main/phone-push.js';
+import { createTurnNotifier } from '../main/turn-notifications.js';
+import { approvalCardView } from '../main/approval-wait.js';
+import { setFinishNotifier } from '../main/session/finish.js';
+import { setStuckNotifier } from '../main/stuck-notice.js';
+import { connectionLossLine } from '../main/connection-loss-notice.js';
+import { mainText, restoreMainTextTranslations } from '../main/main-texts.js';
 
 const help = `Chat On Steroids — Node daemon (Linux)
   init --tunnel-id ID [--folder PATH] [--keep-urls]  create a new profile for an OpenAI tunnel
   init --manual [--folder PATH] [--keep-urls]       use your own supported tunnel
   key [--provider openai|openrouter|custom]   read a provider key from stdin
   approve PATH                       approve a local folder (daemon stopped)
+  telegram-link [--allow-control] [--include-details] [--notifications]
+                                     link a bot from private stdin (daemon stopped)
+  telegram-unlink                    forget bot and account (daemon stopped)
+  telegram-status                    show link state (daemon stopped)
   check                              validate profile and required credential (daemon stopped)
   serve [--bridge-only]              run in foreground, no Electron
   --profile PATH                     select a separate private Node profile
@@ -71,6 +84,7 @@ function assertLinux(): void {
 async function restoreRuntime(directory: string): Promise<void> {
   initDurableStore(directory);
   initSessionStore(directory);
+  restoreMainTextTranslations(await readDurable<unknown>('main-texts'));
   initConnectorProofPath(directory);
   initBrowserProofPath(directory);
   initWorkerArchivePath(directory);
@@ -118,7 +132,7 @@ async function restoreRuntime(directory: string): Promise<void> {
     pauseSwarmForDisable('multi-agent mode is disabled');
     await writeDurableNow('swarm', snapshotSwarm());
   }
-  setContinuationRecoveryHooks({ repairPrimeTransfer: repairPrimeConversationAfterRecovery, hasPrimeFleet: primeFleetIn });
+  setContinuationRecoveryHooks({ repairPrimeTransfer: repairPrimeConversationAfterRecovery, hasPrimeFleet: primeFleetIn, onRecoveredResume: publishRecoveredResume });
   await restoreContinuations(await readDurable<ContinuationSnapshot>(CONTINUATIONS_STATE));
   await reconcileAgentRequestOwners();
   startAgentRuntimeGc();
@@ -144,6 +158,74 @@ function startSchedules(): ReturnType<typeof setInterval> {
   return setInterval(check, 30_000);
 }
 
+/** No native notification or idle-state dependency. The upstream phone policy handles unknown idle. */
+async function startNodePhone(): Promise<() => void> {
+  installPhonePush({ settings: () => ({ ...DEFAULT_PHONE_PUSH, ...getConfig().ui.phonePush }),
+    token: () => getSecret('ntfyToken'), now: Date.now, idleState: () => 'unknown',
+    post: async (url, body, headers) => {
+      const reply = await fetch(url, { method: 'POST', body, headers, signal: AbortSignal.timeout(10_000), redirect: 'error' });
+      return { ok: reply.ok, status: reply.status };
+    }, log: logInfo, telegram: telegramDestination });
+  const unsubscribe = await startTelegramRuntime({ fetch });
+  const turnNotifier = createTurnNotifier({ getSession,
+    lastAnswer: async id => { const [answer] = await readRecentEvents(id, 1, { kinds: ['assistant_message'] });
+      return answer?.kind === 'assistant_message' ? answer.message.text : null; },
+    enabled: () => false, focused: () => false, automated: goalSwitchEnabledFor, recentlyNotified: () => false, show: () => {},
+    turnStartedAt: async id => { const [start] = await readRecentEvents(id, 1, { kinds: ['turn_start'] }); return start?.time ?? null; },
+    phone: event => { void pushToPhone({ kind: 'finished', ...event }); }
+  });
+  turnNotifier.seed(await listSessions().catch(() => []));
+  const unlisten = onSessionChange(change => {
+    const ids = change.sessionIds ?? [];
+    void turnNotifier.handle(ids).catch(() => logWarn('phone: turn notification failed'));
+    noteTelegramSessionChange(ids);
+  });
+  const needsYou = (id: string) => {
+    void getSession(id).catch(() => null).then(summary => {
+      const card = summary?.conversationId ? approvalCardView(summary.conversationId) : null;
+      return pushToPhone({ kind: 'needs-you', sessionId: id, chatTitle: summary?.title || 'Chat On Steroids',
+        conversationId: summary?.conversationId ?? null,
+        ...(card && !card.answer ? { approval: { sessionId: id, cardId: card.id } } : {}) });
+    }).catch(() => logWarn('phone: approval notification failed'));
+    return false;
+  };
+  setFinishNotifier((_title, _body, id) => needsYou(id));
+  setStuckNotifier((_title, _body, id) => needsYou(id));
+  setConnectionLossNotifier(surface => { void pushToPhone({ kind: 'failed', detail: connectionLossLine(surface, mainText) }); return false; });
+  return () => { stopTelegram(); unsubscribe(); unlisten(); setFinishNotifier(null); setStuckNotifier(null); setConnectionLossNotifier(null); };
+}
+
+/** Pair without a second bridge/tunnel; never output the bot token. */
+async function telegramSetup(directory: string, command: string, options: { control: boolean; details: boolean; notifications: boolean }): Promise<void> {
+  initDurableStore(directory);
+  initSessionStore(directory);
+  const unsubscribe = await startTelegramRuntime({ fetch, offlineSetup: true });
+  try {
+    if (command === 'telegram-status') { console.log('Telegram: ' + (telegramView().botName && telegramView().userName ? 'linked' : 'off')); return; }
+    if (command === 'telegram-unlink') { await disconnectTelegram(); console.log('Telegram unlinked.'); return; }
+    const view = await connectTelegram(await readKey());
+    if (view.state !== 'pairing' || !view.code || !view.codeUntil) throw new Error('Telegram pairing did not start');
+    console.log(`In your private Telegram conversation with ${view.botName}, send /start ${view.code}`);
+    // Do not admit ordinary remote commands during offline pairing; stop as soon as linked.
+    let interrupted = false;
+    const cancel = () => { interrupted = true; stopTelegram(); };
+    process.once('SIGINT', cancel); process.once('SIGTERM', cancel);
+    try {
+      while (!interrupted && Date.now() < view.codeUntil && telegramView().state !== 'linked') {
+        await new Promise(resolve => setTimeout(resolve, 200));
+      }
+      if (telegramView().state !== 'linked') throw new Error('Telegram pairing not completed. Run telegram-link again.');
+      stopTelegram();
+      const config = getConfig();
+      const push = { ...DEFAULT_PHONE_PUSH, ...config.ui.phonePush };
+      await saveConfig({ ...config, ui: { ...config.ui, phonePush: { ...push,
+        ...(options.control ? { telegramSteer: true } : {}), ...(options.details ? { includeDetails: true } : {}),
+        ...(options.notifications ? { enabled: true, ntfy: false, onlyWhenAway: false } : {}) } } });
+      console.log('Telegram linked. Start the regular Node service.');
+    } finally { process.removeListener('SIGINT', cancel); process.removeListener('SIGTERM', cancel); }
+  } finally { stopTelegram(); unsubscribe(); await flushDurable(); }
+}
+
 async function serve(directory: string, bridgeOnly: boolean, showUrl: boolean): Promise<void> {
   // No embedded browser, native input approvals or desktop update code in this runtime.
   if (getConfig().ui.chatBrowser === 'cos' || getConfig().ui.linuxDesktopEnabled)
@@ -151,6 +233,7 @@ async function serve(directory: string, bridgeOnly: boolean, showUrl: boolean): 
   process.env.COS_BROWSER_WORKSPACE = '1';
   process.env.COS_GUIX_MANAGED = '1';
   let schedules: ReturnType<typeof setInterval> | null = null;
+  let stopPhone: (() => void) | null = null;
   let stopping = false;
   let stopResolve!: () => void;
   const stopped = new Promise<void>(resolve => { stopResolve = resolve; });
@@ -167,6 +250,7 @@ async function serve(directory: string, bridgeOnly: boolean, showUrl: boolean): 
     if (stopping) return;
     if (getConfig().controlApi.enabled) await startControlApi();
     if (!bridgeOnly) {
+      try { stopPhone = await startNodePhone(); } catch { logWarn('Telegram startup failed; Core continues'); }
       let last = '';
       let displayedUrl = '';
       onStatusChange(status => {
@@ -190,6 +274,7 @@ async function serve(directory: string, bridgeOnly: boolean, showUrl: boolean): 
     process.removeListener('SIGINT', requestStop);
     process.removeListener('SIGTERM', requestStop);
     if (schedules) clearInterval(schedules);
+    stopPhone?.();
     stopInputStartup();
     await runShutdownSequence([
       { name: 'admission/drain', budgetMs: 40_000, run: () => [shutdownConnection(), shutdownBridge(), shutdownControlApi(), stopAgentRuntimeGc()] },
@@ -215,13 +300,13 @@ async function main(): Promise<void> {
   const { values, positionals } = parseArgs({ allowPositionals: true, options: {
     help: { type: 'boolean' }, profile: { type: 'string' }, 'tunnel-id': { type: 'string' },
     manual: { type: 'boolean' }, folder: { type: 'string' }, 'keep-urls': { type: 'boolean' }, 'bridge-only': { type: 'boolean' },
-    'show-url': { type: 'boolean' }, provider: { type: 'string' }
+    'show-url': { type: 'boolean' }, provider: { type: 'string' }, 'allow-control': { type: 'boolean' }, 'include-details': { type: 'boolean' }, notifications: { type: 'boolean' }
   } });
   const [command, argument, ...extra] = positionals;
   if (values.help || !command) { console.log(help); return; }
   assertLinux();
   process.umask(0o077);
-  if (!['init', 'key', 'approve', 'check', 'serve'].includes(command) || extra.length || (command === 'approve' ? !argument : !!argument))
+  if (!['init', 'key', 'approve', 'check', 'serve', 'telegram-link', 'telegram-unlink', 'telegram-status'].includes(command) || extra.length || (command === 'approve' ? !argument : !!argument))
     throw new Error('Invalid command; use --help');
   if (command === 'init' && (Boolean(values.manual) === Boolean(values['tunnel-id']) ||
       (values['tunnel-id'] && !TUNNEL_ID_PATTERN.test(values['tunnel-id']))))
@@ -230,6 +315,7 @@ async function main(): Promise<void> {
   if (command !== 'serve' && (values['bridge-only'] || values['show-url'])) throw new Error('Runtime flags require serve');
   if (values.provider && (command !== 'key' || !['openai', 'openrouter', 'custom'].includes(values.provider)))
     throw new Error('Use --provider openai, openrouter or custom only with the key command.');
+  if (command !== 'telegram-link' && (values['allow-control'] || values['include-details'] || values.notifications)) throw new Error('Telegram options require telegram-link');
   const requested = values.profile ?? defaultProfile();
   if (command === 'init' && !values.profile) await mkdir(resolve(requested, '..'), { recursive: true, mode: 0o700 });
   const owned = await acquireProfile(requested, command === 'init');
@@ -266,6 +352,8 @@ async function main(): Promise<void> {
     } else if (command === 'approve') {
       await approveFolder(resolve(argument!));
       console.log('Folder approved.');
+    } else if (command.startsWith('telegram-')) {
+      await telegramSetup(owned.path, command, { control: values['allow-control'] === true, details: values['include-details'] === true, notifications: values.notifications === true });
     } else {
       const apiKey = await getSecret(setupApiKeySlot(getConfig().tunnel.profileId));
       if (storedSecretsUnreadable()) throw new Error('Encrypted Node credentials are unreadable.');

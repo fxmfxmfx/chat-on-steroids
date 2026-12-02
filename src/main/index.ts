@@ -1,8 +1,8 @@
+import { startTelegramRuntime } from './telegram-runtime.js';
 import { browserWorkspaceAvailable, initBrowserWorkspace } from './browser-workspace.js';
 import { appBrand, refreshNativeBrand } from './app-brand.js';
 import { closeRemoteSessions } from './remote/ssh.js';
-import { sendDesktopInput, stopInputStartup } from './session/start-input.js';
-import { steerFromTelegram } from './telegram-steer.js';
+import { stopInputStartup } from './session/start-input.js';
 import { browserExtensionRequired } from '../shared/types.js';
 import { requestSessionFinishGoal, setFinishNotifier } from './session/finish.js';
 /**
@@ -29,7 +29,7 @@ import {
 } from './connection.js';
 import { setSystemProxyResolver } from './tunnel/index.js';
 import { configureAppProxy, refreshAppProxy } from './app-proxy.js';
-import { openSessionChat, registerIpc } from './ipc.js';
+import { openSessionChat, registerIpc, rendererRetainsDraftAttachment } from './ipc.js';
 import { getChatModels, restoreChatModels, startChatModelDiscovery } from './chat-models.js';
 import { flushLogBeforeExit, initLogFile, logError, logInfo, logWarn, onLog, snapshotLogOnCrash } from './logger.js';
 import { noteRuntimeEvent, tallyLogEntry } from './diagnostics-facts.js';
@@ -37,16 +37,15 @@ import { unifiedExecManager } from './codex/manager.js';
 import { workspaceTerminalsExited } from './workspace-terminal.js';
 import { getSecret, initSecretsPath, keychainReadPending } from './secrets.js';
 import { installPhonePush, pushToPhone } from './phone-push.js';
-import { noteAutomationChanged, startTelegram, stopTelegram, telegramDestination } from './telegram-app.js';
-import { statusChatsFrom } from './telegram-status.js';
-import { approvalCardView, requestApprovalAnswer } from './approval-wait.js';
+import { noteTelegramSessionChange, stopTelegram, telegramDestination } from './telegram-app.js';
+import { approvalCardView } from './approval-wait.js';
 import { createSoundReadiness, installSoundCues, soundCue, soundQuietHours } from './sound-cues.js';
 import { DEFAULT_PHONE_PUSH } from '../shared/phone-push.js';
 import { mainText, mainTextTranslations, onMainTextsChange, restoreMainTextTranslations } from './main-texts.js';
 import { isMainText } from '../shared/main-texts.js';
 import { executableFingerprint, initKeychainNotice } from './keychain-notice.js';
 import { pluginManager } from './plugins/manager.js';
-import { onSessionAutomationChange, sessionActivityExpiresAt, sessionControlsFor, sessionHoldsTurn, setBrowserOpener, setBrowserWorkArea, setSessionAutomation, shutdownBridge, startBridge, stopSessionTurn } from './bridge.js';
+import { publishRecoveredResume, sessionActivityExpiresAt, setBrowserOpener, setBrowserWorkArea, shutdownBridge, startBridge } from './bridge.js';
 import { setStuckNotifier } from './stuck-notice.js';
 import { flushSessions, getSession, getSessionOrNullIfMissing, initSessionStore, listSessions, readRecentEvents, setRecordingStorageLimit } from './session/store.js';
 import { runDueSchedules, safeFailureReason, type RunnerDeps } from './scheduled-runs.js';
@@ -107,7 +106,6 @@ import {
   GOAL_HELPER_SIZE_STATE,
   restoreGoalHelperSize,
   goalSwitchEnabledFor,
-  goalSwitchFor,
   restoreGoalObjectives,
   restoreGoalOutcomes,
   restoreGoalReplies,
@@ -589,61 +587,8 @@ void app.whenReady().then(async () => {
     log: logInfo,
     telegram: telegramDestination
   });
-  // Telegram's pause stands only until the person's own control changes the switch (#1990).
-  onSessionAutomationChange((sessionId, on, from) => { if (from !== 'Telegram') noteAutomationChanged(sessionId, on); });
-  // A Telegram bot of the person's own, as a second phone destination (#1934): outgoing requests only.
-  void startTelegram({
-    fetch: (url, init) => net.fetch(url, init),
-    log: logInfo,
-    mainText,
-    details: () => ({ ...DEFAULT_PHONE_PUSH, ...getConfig().ui.phonePush }).includeDetails,
-    lastAnswer: async id => {
-      const [answer] = await readRecentEvents(id, 1, { kinds: ['assistant_message'], acceptEvent: event => event.kind === 'assistant_message' && event.final && !event.retracted });
-      return answer?.kind === 'assistant_message' ? answer.message.text : null;
-    },
-    chats: async () => statusChatsFrom(await listSessions(),
-      { goal: goalSwitchFor, card: approvalCardView, activityExpiresAt: sessionActivityExpiresAt,
-        held: sessionHoldsTurn }, Date.now()),
-    // Phase 2 (2026-10-31): the app's own Stop and Goal/Loop switch, and the composer's send path.
-    stop: async sessionId => {
-      try {
-        const controls = await sessionControlsFor(sessionId);
-        const turnId = controls.activeTurnId ?? controls.heldTurnId;
-        if (!turnId) return 'nothing';
-        await stopSessionTurn(sessionId, turnId, { from: 'Telegram' });
-        logInfo(`telegram: Stop requested for session ${sessionId}, turn ${turnId}`);
-        return 'done';
-      } catch (error) {
-        logWarn(`telegram: could not stop session ${sessionId}: ${error instanceof Error ? error.message : String(error)}`);
-        return 'failed';
-      }
-    },
-    setAutomation: async (sessionId, on) => {
-      const conversationId = (await getSession(sessionId).catch(() => null))?.conversationId;
-      if (!conversationId) return false;
-      try {
-        // Off keeps which of Goal and Loop it was; on brings that one back.
-        await setSessionAutomation(sessionId, on ? goalSwitchFor(conversationId).mode : 'off', undefined, 'Telegram');
-        return true;
-      } catch (error) {
-        logWarn(`telegram: could not turn ${on ? 'on' : 'off'} Goal/Loop for session ${sessionId}: ${error instanceof Error ? error.message : String(error)}`);
-        return false;
-      }
-    },
-    steer: (sessionId, text) => steerFromTelegram({
-      allowed: () => ({ ...DEFAULT_PHONE_PUSH, ...getConfig().ui.phonePush }).telegramSteer === true,
-      session: getSession,
-      followUpQueues: () => getConfig().ui.followUp === 'queue',
-      send: sendDesktopInput,
-      log: logInfo
-    }, sessionId, text),
-    deny: async (sessionId, cardId) => {
-      const conversationId = (await getSession(sessionId).catch(() => null))?.conversationId;
-      if (!conversationId) return 'already';
-      const answer = requestApprovalAnswer(conversationId, cardId, 'deny');
-      if (answer.ok) { logInfo(`approval card: the user chose deny in Telegram for ${conversationId}`); return 'denied'; }
-      return answer.error === 'no_card' || answer.error === 'card_changed' || answer.error === 'answer_pending' ? 'already' : 'failed';
-    }
+  void startTelegramRuntime({ fetch: (url, init) => net.fetch(url, init),
+    retainsDraft: id => rendererRetainsDraftAttachment(window && !window.isDestroyed() ? window.webContents : undefined, id)
   }).catch(error => logWarn(`telegram: could not start: ${error instanceof Error ? error.message : String(error)}`));
   // Codex's turn-completion notifications: a finished answer in a background window.
   const turnNotifier = createTurnNotifier({
@@ -683,7 +628,11 @@ void app.whenReady().then(async () => {
     }
   });
   turnNotifier.seed(await listSessions().catch(() => []));
-  onSessionChange(change => void turnNotifier.handle(change.sessionIds ?? []));
+  onSessionChange(change => {
+    const ids = change.sessionIds ?? [];
+    void turnNotifier.handle(ids);
+    noteTelegramSessionChange(ids);
+  });
   // #1826: scheduled runs. Checked every 30 s and right after the computer wakes; a run missed
   // while it slept or the app was closed goes out once, labelled late.
   const scheduleDeps: RunnerDeps = {
@@ -823,7 +772,8 @@ void app.whenReady().then(async () => {
   // have to finish publishing the prime transfer that was frozen in that snapshot.
   setContinuationRecoveryHooks({
     repairPrimeTransfer: repairPrimeConversationAfterRecovery,
-    hasPrimeFleet: primeFleetIn
+    hasPrimeFleet: primeFleetIn,
+    onRecoveredResume: publishRecoveredResume
   });
   const savedContinuations = await readDurable<ContinuationSnapshot>(CONTINUATIONS_STATE);
   if (windowActivation.isDisabled()) return;

@@ -6577,7 +6577,7 @@ it.each(['matching', 'wrong-document', 'unsafe-draft', 'newer-navigation', 'pinn
   });
   const code = backgroundSource.slice(backgroundSource.indexOf('async function pruneManagedTabs('), backgroundSource.indexOf('\nfunction maintain(', backgroundSource.indexOf('async function pruneManagedTabs(')));
   const prune = vm.runInNewContext(`${code}\npruneManagedTabs`, {
-    serializeTab: (_id: number, run: () => Promise<unknown>) => run(), tabRemovals: {}, persistLive: async () => undefined,
+    serializeTab: (_id: number, run: () => Promise<unknown>) => run(), tabRemovals: {}, deferredRevivals: [], persistLive: async () => undefined,
     cleanConversationId: (id: string) => id, conversationForTab: () => conversationId,
     conversationFromUrl: (url: string) => url.split('/c/')[1], tabDocuments: { '71': scenario === 'wrong-document' ? 'replacement' : 'doc' },
     tabEpochs: { '71': 0 }, ownsDocument: () => true, journalCountForConversation: () => 0,
@@ -6590,14 +6590,20 @@ it.each(['matching', 'wrong-document', 'unsafe-draft', 'newer-navigation', 'pinn
   if (scenario === 'matching') expect(sendMessage.mock.calls[0]?.[1]).toMatchObject({ cancelledDecisions: claims });
 });
 
-it.each(['idle', 'selected', 'selected-before-proof', 'selected-during-proof', 'draft', 'pinned', 'navigation', 'journal'])('releases an idle page only while its document remains unused: %s', async scenario => {
+it.each(['idle', 'selected', 'selected-before-proof', 'selected-during-proof', 'draft', 'pinned', 'navigation', 'journal', 'wake-pending', 'wake-during-proof',
+  'minimized-background', 'minimized-unowned', 'minimized-focused', 'restored-during-proof'])('releases an idle page only while its document remains unused: %s', async scenario => {
   const conversationId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
-  const tab = { id: 71, url: `https://chatgpt.com/c/${conversationId}`, active: scenario === 'selected', pinned: scenario === 'pinned' };
+  const background = scenario.startsWith('minimized-') || scenario === 'restored-during-proof';
+  const tab = { id: 71, windowId: 7, url: `https://chatgpt.com/c/${conversationId}`, active: scenario === 'selected' || background, pinned: scenario === 'pinned' };
   const remove = vi.fn();
   const code = backgroundSource.slice(backgroundSource.indexOf('async function pruneManagedTabs('), backgroundSource.indexOf('\nfunction maintain(', backgroundSource.indexOf('async function pruneManagedTabs(')));
   let probed = false;
+  const wake = { id: 'aabbccdd', conversationId };
+  const deferredRevivals = scenario === 'wake-pending' ? [wake] : [];
   const prune = vm.runInNewContext(`${code}\npruneManagedTabs`, {
-    serializeTab: (_id: number, run: () => Promise<unknown>) => run(), tabRemovals: {}, persistLive: async () => undefined,
+    serializeTab: (_id: number, run: () => Promise<unknown>) => run(), tabRemovals: {}, deferredRevivals, persistLive: async () => undefined,
+    storedBackgroundWindow: async () => ({ id: scenario === 'minimized-unowned' ? 8 : 7,
+      state: scenario === 'restored-during-proof' && probed ? 'normal' : 'minimized', focused: scenario === 'minimized-focused' }),
     cleanConversationId: (id: string) => id, conversationForTab: () => conversationId,
     conversationFromUrl: (url: string) => url.split('/c/')[1], tabDocuments: { '71': 'doc' },
     tabEpochs: { '71': 0 }, ownsDocument: () => true,
@@ -6605,13 +6611,16 @@ it.each(['idle', 'selected', 'selected-before-proof', 'selected-during-proof', '
     tabReply: async () => {
       probed = true;
       if (scenario === 'selected-during-proof') tab.active = true;
+      if (scenario === 'wake-during-proof') deferredRevivals.push(wake);
       return { safe: scenario !== 'draft', conversationId, navigationEpoch: 0 };
     },
     chrome: { tabs: { get: async () => ({ ...tab, active: tab.active || scenario === 'selected-before-proof',
       ...(scenario === 'navigation' && probed ? { pendingUrl: 'https://chatgpt.com/' } : {}) }), remove } }
   });
-  await prune([tab], { managedConversations: [conversationId] }, new Set(), new Set([conversationId]));
-  expect(remove).toHaveBeenCalledTimes(scenario === 'idle' ? 1 : 0);
+  await prune([tab], { background, managedConversations: [conversationId] }, new Set(), new Set([conversationId]));
+  expect(remove).toHaveBeenCalledTimes(['idle', 'minimized-background'].includes(scenario) ? 1 : 0);
+  if (scenario === 'wake-pending') expect(probed).toBe(false);
+  if (scenario === 'restored-during-proof') expect(probed).toBe(true);
 });
 
 it.each([
@@ -6642,7 +6651,7 @@ it.each([
   const code = backgroundSource.slice(backgroundSource.indexOf('async function pruneManagedTabs('),
     backgroundSource.indexOf('\nfunction maintain(', backgroundSource.indexOf('async function pruneManagedTabs(')));
   const prune = vm.runInNewContext(`${code}\npruneManagedTabs`, {
-    serializeTab: (_id: number, run: () => Promise<unknown>) => run(), tabRemovals: {}, persistLive: async () => undefined,
+    serializeTab: (_id: number, run: () => Promise<unknown>) => run(), tabRemovals: {}, deferredRevivals: [], persistLive: async () => undefined,
     Date: { now: () => now },
     cleanConversationId: (id: string) => id, conversationForTab: () => conversationId,
     conversationFromUrl: (url: string) => url.split('/c/')[1], tabDocuments: { '71': 'doc' },

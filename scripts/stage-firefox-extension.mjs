@@ -1,6 +1,7 @@
 import { cp, copyFile, lstat, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { extensionStamp, STAMP_FILE } from './write-extension-stamp.mjs';
 import { FIREFOX_ADDON_ID, FIREFOX_UPDATE_URL } from './firefox-update-manifest.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -75,6 +76,9 @@ export async function stageFirefoxExtension(output = defaultOutput, build = proc
   await mkdir(releaseRoot, { recursive: true });
   await rm(target, { recursive: true, force: true });
   await cp(extensionRoot, target, { recursive: true, force: true });
+  // The canonical Chromium manifest is part of the shared build identity. The
+  // Gecko manifest and added LICENSE are packaging differences, not another runtime.
+  await writeFile(path.join(target, STAMP_FILE), `${extensionStamp(extensionRoot)}\n`, 'utf8');
   await writeFile(path.join(target, 'manifest.json'), `${JSON.stringify(firefoxManifest(sourceManifest, build), null, 2)}\n`, 'utf8');
   await copyFile(path.join(root, 'LICENSE'), path.join(target, 'LICENSE'));
   return target;

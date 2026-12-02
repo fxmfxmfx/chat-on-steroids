@@ -42,9 +42,8 @@ it('asks for an extension reload only when the extension is older than this app'
   expect(action.hidden).toBe(true);
 });
 
-// 2.1.39 release round: the VM's Firefox still ran the 2.1.38 add-on, and the notice told the person
-// to reload the extension from the app's folder. Firefox runs the signed add-on and updates it itself.
-it('tells a Firefox user how Firefox updates its add-on instead of pointing at the app folder', async () => {
+// In the fork, an upstream signed add-on is not the matching build.
+it('tells a Firefox user how to load the fork add-on instead of pointing at the Chromium folder', async () => {
   const mounted = await mountChat({
     bridge: {
       running: true, port: 8765, paired: true, present: true, lastSeenAt: Date.now(), extensionVersion: '2.0.1',
@@ -53,7 +52,7 @@ it('tells a Firefox user how Firefox updates its add-on instead of pointing at t
   });
   const text = mounted.window.document.getElementById('updateText')!.textContent!;
   expect(text).toContain('2.0.1');
-  expect(text).toContain('about:addons');
+  expect(text).toContain('about:debugging');
   expect(text).not.toContain('folder');
 });
 
@@ -67,8 +66,26 @@ it('gives Firefox advice when the outdated extension is Firefox’s, whichever b
   });
   const text = mounted.window.document.getElementById('updateText')!.textContent!;
   expect(text).toContain('2.0.1');
-  expect(text).toContain('about:addons');
+  expect(text).toContain('about:debugging');
   expect(text).not.toContain('folder');
+});
+
+it('shows a persistent build warning even when both release versions agree, and clears it on a matching report', async () => {
+  const mounted = await mountChat();
+  const next = structuredClone(mounted.state) as any;
+  next.bridge = { ...next.bridge, running: true, paired: true, present: true, extensionVersion: next.update.current,
+    extensionBuild: { status: 'mismatch', expected: 'a0a0a0a0a0a0', reported: 'deadbeefcafe' } };
+  mounted.push(next);
+  const doc = mounted.window.document;
+  expect(doc.getElementById('updateNotice')!.hidden).toBe(false);
+  expect(doc.getElementById('updateText')!.textContent).toContain('deadbeefcafe');
+  expect(doc.getElementById('updateExtension')!.hidden).toBe(false);
+  next.bridge.extensionBuild = { status: 'unverified', expected: 'a0a0a0a0a0a0', reported: null, engine: 'gecko' };
+  mounted.push(next);
+  expect(doc.getElementById('updateText')!.textContent).toContain('about:debugging');
+  next.bridge.extensionBuild = { status: 'matching', expected: 'a0a0a0a0a0a0', reported: 'a0a0a0a0a0a0' };
+  mounted.push(next);
+  expect(doc.getElementById('updateNotice')!.hidden).toBe(true);
 });
 
 it('shows a missing-extension reminder while connected and clears it after the companion reports in', async () => {

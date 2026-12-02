@@ -34,7 +34,7 @@ vi.mock('electron', () => ({
 }));
 
 // This suite owns IPC behavior, not Electron's packaged-vs-checkout path discovery.
-vi.mock('../src/main/extension-path.js', () => ({ extensionDir: () => process.cwd(), shippedExtensionBuild: () => null, extensionUpdateOffer: () => null, prepareExtensionUpdate: () => null }));
+vi.mock('../src/main/extension-path.js', () => ({ extensionDir: () => process.cwd(), shippedExtensionArchive: () => Buffer.from('local fork bytes'), shippedExtensionBuild: () => null, extensionUpdateOffer: () => null, prepareExtensionUpdate: () => null }));
 vi.mock('../src/main/browser.js', () => ({ openInPreferredBrowser: vi.fn(async () => 'chrome.exe') }));
 const surfacePaths = vi.hoisted(() => ({ forget: vi.fn(async () => undefined) }));
 vi.mock('../src/main/mcp/persistent-paths.js', () => ({
@@ -71,7 +71,6 @@ const { registerIpc, cleanSessionName, personsMessage, openSessionChat } = await
 const { openInPreferredBrowser } = await import('../src/main/browser.js');
 const bridgeModule = await import('../src/main/bridge.js');
 const { app, nativeTheme, safeStorage, shell, dialog } = await import('electron');
-const { extensionDownloadUrl } = await import('../src/main/version.js');
 const { resetWorkspaces, setWorkspaceFor, workspaceEntries } = await import('../src/main/workspace.js');
 const { faultGate, makeTempDir, removeTempDir } = await import('./helpers.js');
 
@@ -1448,13 +1447,20 @@ describe('bounded IPC identities and OS launch results', () => {
     expect(reply.error).toMatch(/could not open.*access is denied/i);
   });
 
-  it('opens the extension recovery ZIP from the installed app version, never releases/latest', async () => {
-    vi.mocked(app.getVersion).mockReturnValueOnce('1.8.8');
+  it('saves recovery bytes from the installed fork instead of opening an upstream download', async () => {
+    const filePath = path.join(dir, 'fork-extension.zip');
+    vi.mocked(dialog.showSaveDialog).mockResolvedValueOnce({ canceled: false, filePath });
     const reply = await handlers.get('bridge:downloadExtension')!(null, undefined);
-
     expect(reply).toEqual({ ok: true, data: true });
-    expect(shell.openExternal).toHaveBeenCalledWith(extensionDownloadUrl('1.8.8'));
-    expect(vi.mocked(shell.openExternal).mock.calls[0]?.[0]).not.toContain('/releases/latest/');
+    expect(await fs.readFile(filePath, 'utf8')).toBe('local fork bytes');
+    expect(shell.openExternal).not.toHaveBeenCalled();
+    vi.mocked(dialog.showSaveDialog).mockResolvedValueOnce({ canceled: true, filePath: '' });
+    expect(await handlers.get('bridge:downloadExtension')!(null, undefined)).toEqual({ ok: true, data: false });
+  });
+
+  it('opens fork installation instructions for Firefox, never the official signed add-on', async () => {
+    expect(await handlers.get('browser:setupOpen')!(null, { browser: 'firefox', page: 'extensions' })).toEqual({ ok: true, data: true });
+    expect(openInPreferredBrowser).toHaveBeenCalledWith('https://github.com/whenyoufind/chat-on-steroids#matching-fork-extension', { browser: 'firefox', reveal: true });
   });
 
   it('bounds and validates an agent id before it reaches the global broker', async () => {

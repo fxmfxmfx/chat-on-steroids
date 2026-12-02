@@ -3393,6 +3393,8 @@ async function pruneManagedTabs(tabs, policy, protectedChats, closable) {
   const managed = new Set((Array.isArray(policy.managedConversations) ? policy.managedConversations : []).map(cleanConversationId).filter(Boolean));
   for (const id of closable) managed.add(id);
   const owned = tab => managed.has(conversationForTab(tab));
+  // A new wake can arrive after this maintenance pass obtained its close policy.
+  const waking = id => deferredRevivals.some(entry => entry.conversationId === id);
   // Keep the selected/recent copy. The oldest surplus goes first, independent of query order.
   const ordered = [...tabs].sort((a, b) => Number(b.active === true) - Number(a.active === true) || (b.lastAccessed || 0) - (a.lastAccessed || 0) || a.id - b.id);
   const keeper = new Map();
@@ -3400,11 +3402,18 @@ async function pruneManagedTabs(tabs, policy, protectedChats, closable) {
   const activity = policy.conversationActivityAt || {};
   // Order by model work. Recent user access separately vetoes ordinary idle closure;
   // reading an old chat must not make its model work look active or change reuse policy.
-  const reading = tab => {
-    if (tab.active) return true;
+  const reading = (tab, hiddenWindowId = null) => {
+    if (tab.active && tab.windowId !== hiddenWindowId) return true;
     const age = Date.now() - tab.lastAccessed;
     return Number.isFinite(tab.lastAccessed) && tab.lastAccessed > 0 && age >= 0 &&
       Number.isFinite(policy.idleCloseAfterMs) && policy.idleCloseAfterMs > 0 && age < policy.idleCloseAfterMs;
+  };
+  // `active` identifies the selected tab even in a minimized window. Only the exact
+  // CoS-owned hidden window proves the selection cannot currently be read by the user.
+  const hiddenWindow = async tab => {
+    if (policy.background !== true || !tab.active || !Number.isInteger(tab.windowId)) return null;
+    const window = await storedBackgroundWindow().catch(() => null);
+    return window?.id === tab.windowId && window.state === 'minimized' && window.focused === false ? window.id : null;
   };
   const candidates = ordered.filter(owned).sort((a, b) =>
     Number(keeper.get(conversationForTab(b)) !== b.id) - Number(keeper.get(conversationForTab(a)) !== a.id) ||
@@ -3414,12 +3423,12 @@ async function pruneManagedTabs(tabs, policy, protectedChats, closable) {
     const conversationId = conversationForTab(tab);
     if (!Number.isInteger(tab.id) || tab.pinned) continue;
     const duplicate = keeper.get(conversationId) !== tab.id && remaining.some(other => other.id !== tab.id && conversationForTab(other) === conversationId);
-    if (protectedChats.has(conversationId)) continue;
+    if (protectedChats.has(conversationId) || waking(conversationId)) continue;
     // App policy can release an idle page without retiring its durable worker/chat.
     // Keep a selected or recently read page; terminal/duplicate cleanup keeps its own rules.
     if (!duplicate && !retired.has(conversationId) && !closable.has(conversationId)) continue;
     const idlePage = !duplicate && !retired.has(conversationId);
-    if (idlePage && reading(tab)) continue;
+    if (idlePage && !tab.active && reading(tab)) continue;
     const source = { tab: tab.id, documentId: tabDocuments[String(tab.id)], navigationEpoch: tabEpochs[String(tab.id)] };
     if (!ownsDocument(source) || journalCountForConversation(conversationId) > 0) continue;
     const cancelledClaims = (Array.isArray(policy.cancelledDecisionClaims) ? policy.cancelledDecisionClaims : [])
@@ -3428,8 +3437,9 @@ async function pruneManagedTabs(tabs, policy, protectedChats, closable) {
     // Cancellation names a document, not every future tab that happens to reopen its chat.
     if (cancelledClaims.length && !cancelledDecisions.length) continue;
     try {
+      const hidden = idlePage ? await hiddenWindow(tab) : null;
       const current = await chrome.tabs.get(tab.id);
-      if (current.pinned || (idlePage && reading(current)) || conversationFromUrl(current.url) !== conversationId || current.pendingUrl) continue;
+      if (current.pinned || (idlePage && reading(current, hidden)) || conversationFromUrl(current.url) !== conversationId || current.pendingUrl) continue;
 
       const proof = await tabReply(tab.id, { type: 'clf-tab-close-check', conversationId,
         ...(cancelledDecisions.length ? { cancelledDecisions } : {}) }, { documentId: source.documentId });
@@ -3441,8 +3451,10 @@ async function pruneManagedTabs(tabs, policy, protectedChats, closable) {
       // Queue onRemoved behind the actual API result (the Internal host may emit it
       // before remove resolves). An attempted/rejected removal is not origin proof.
       const removed = await serializeTab(tab.id, async () => {
+        const hidden = idlePage ? await hiddenWindow(current) : null;
         const latest = await chrome.tabs.get(tab.id);
-        if (latest.pinned || (idlePage && reading(latest)) || latest.pendingUrl || conversationFromUrl(latest.url) !== conversationId || !ownsDocument(source) || journalCountForConversation(conversationId) > 0) return false;
+        if (latest.pinned || (idlePage && reading(latest, hidden)) || latest.pendingUrl || conversationFromUrl(latest.url) !== conversationId ||
+            !ownsDocument(source) || journalCountForConversation(conversationId) > 0 || waking(conversationId)) return false;
         await chrome.tabs.remove(tab.id);
         tabRemovals[String(tab.id)] = { ...source, conversationId };
         tabRemovals = Object.fromEntries(Object.entries(tabRemovals).slice(-1000));

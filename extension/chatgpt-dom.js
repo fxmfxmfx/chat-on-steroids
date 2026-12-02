@@ -888,9 +888,14 @@ var CLF_DOM = (() => {
     let touched = false;
     let files = [];
     const events = ['input', 'change', 'keydown', 'pointerdown', 'paste', 'drop'];
-    const changed = event => { if (event.isTrusted) touched = true; };
-    for (const name of events) host?.addEventListener(name, changed, true);
-    const same = () => !touched && stillCurrent() && composer() === box && box?.isConnected && compact(editorText(box)) === insertedText;
+    const changed = event => {
+      if (event.isTrusted && (host?.contains(event.target) || composerBox()?.contains(event.target))) touched = true;
+    };
+    // Keep watching the active composer even before a replacement has proved draft ownership.
+    for (const name of events) document.addEventListener(name, changed, true);
+    const unchanged = (editor = composer()) => !touched && stillCurrent() &&
+      editor?.isConnected && compact(editorText(editor)) === insertedText;
+    const same = () => composer() === box && composerBox(box) === host && unchanged(box);
     const ownsAttachments = () => {
       if (!same() || !host) return false;
       const current = [...host.querySelectorAll('button[aria-label]')].filter(node => composerFileName(node));
@@ -898,8 +903,16 @@ var CLF_DOM = (() => {
         !host.querySelector('[aria-busy="true"], [role="progressbar"], [data-inline-file-uploading]');
     };
     return {
-      attachments(nodes) { if (same()) files = [...nodes]; },
-      untouched: same,
+      attachments(nodes) {
+        const next = composer(), nextHost = composerBox(next);
+        if (!nextHost || !unchanged(next)) return;
+        if (next !== box || nextHost !== host) {
+          if (rebound || files.length) return;
+          box = next; host = nextHost; rebound = true;
+        }
+        files = [...nodes];
+      },
+      unchanged,
       current: ownsAttachments,
       async clear() {
         if (!ownsAttachments() || !host) return false;
@@ -930,9 +943,7 @@ var CLF_DOM = (() => {
         if (rebound || touched || files.length || !stillCurrent() || same()) return false;
         const next = composer(), nextHost = composerBox() || composerActions()?.host;
         if (!next?.isConnected || next === box || compact(editorText(next)) !== insertedText || hasComposerAttachments()) return false;
-        for (const name of events) host?.removeEventListener(name, changed, true);
         box = next; host = nextHost; rebound = true;
-        for (const name of events) host?.addEventListener(name, changed, true);
         return same();
       },
       /**
@@ -948,15 +959,13 @@ var CLF_DOM = (() => {
         if (current !== box) {
           if (withdrawRebound) return false;
           const nextHost = composerBox() || composerActions()?.host;
-          for (const name of events) host?.removeEventListener(name, changed, true);
           box = current; host = nextHost; withdrawRebound = true;
-          for (const name of events) host?.addEventListener(name, changed, true);
         }
         current = composer();
         if (touched || current !== box || !box?.isConnected || compact(editorText(box)) !== insertedText || hasComposerAttachments()) return false;
         return clearPromptExact(value);
       },
-      dispose() { for (const name of events) host?.removeEventListener(name, changed, true); }
+      dispose() { for (const name of events) document.removeEventListener(name, changed, true); }
     };
   }
 
@@ -2229,9 +2238,8 @@ var CLF_DOM = (() => {
   }
 
   /** The composer as a whole, used as the root to watch for React replacing it. */
-  function composerBox() {
+  function composerBox(box = composer()) {
     return safe(() => {
-      const box = composer();
       if (!box) return null;
       return box.closest('form') || box.parentElement || null;
     }, null);
@@ -3296,6 +3304,7 @@ var CLF_DOM = (() => {
     if (!Array.isArray(images) || images.length > 20) return refuse('attachment-count-invalid');
     if (!stillCurrent()) return refuse('attachment-target-changed');
     if (hasComposerAttachments()) return refuse('attachment-draft-occupied');
+    if (draft && !draft.unchanged()) return refuse('attachment-draft-changed');
     const png = files.length === 1 && images.length === 1 && files[0].type === 'image/png' &&
       /\.png$/i.test(files[0].name) ? files[0] : null;
     // The current shell uses React-generated ids. Elect by the native upload kind
@@ -3334,9 +3343,9 @@ var CLF_DOM = (() => {
       const check = () => {
         if (finished) return;
         if (!stillCurrent()) return finish(false, 'attachment-target-changed');
-        if (draft?.untouched && !draft.untouched()) return finish(false, 'attachment-draft-changed');
-        const host = composerBox() || composerActions()?.host;
+        const host = composerBox();
         if (!host) { waitingFor = 'attachment-composer-unavailable'; return; }
+        if (draft && !draft.unchanged()) return finish(false, 'attachment-draft-changed');
         waitingFor = 'attachment-tile-unconfirmed';
         // ChatGPT's remove control names the complete filename. Each requested image
         // needs its own new tile; a substring or an old same-name tile is no upload ACK.
@@ -3353,12 +3362,19 @@ var CLF_DOM = (() => {
             return true;
           })) ownedTiles = tiles;
         }
-        if (!ownedTiles && draft?.untouched?.() && tiles.length === images.length) {
-          const matches = images.map(image => tiles.filter(tile => {
+        if (!ownedTiles && draft && tiles.length === images.length) {
+          // Pasted screenshots may share a name. Each displayed name must have one
+          // possible original name, and the number of tiles in each group must match.
+          const remaining = new Map();
+          for (const image of images) remaining.set(image.name, (remaining.get(image.name) || 0) + 1);
+          const originals = [...remaining.keys()];
+          if (tiles.every(tile => {
             const name = composerFileName(tile);
-            return name === image.name || collisionRenamedFile(image.name, name);
-          }));
-          if (matches.every(group => group.length === 1) && new Set(matches.map(group => group[0])).size === images.length) ownedTiles = tiles;
+            const matches = originals.filter(original => original === name || collisionRenamedFile(original, name));
+            if (matches.length !== 1 || !remaining.get(matches[0])) return false;
+            remaining.set(matches[0], remaining.get(matches[0]) - 1);
+            return true;
+          })) ownedTiles = tiles;
         }
         if (!ownedTiles && (!png || tiles.length !== 1)) return;
         const ready = !host.querySelector('[aria-busy="true"], [role="progressbar"], [data-inline-file-uploading]') &&
@@ -3380,7 +3396,10 @@ var CLF_DOM = (() => {
         if (tiles.length !== ownedTiles.length || tiles.some(node => !ownedTiles.includes(node))) return finish(false, 'attachment-tile-ownership-changed');
         waitingFor = 'attachment-not-ready';
         if (ready) {
+          // A native upload can replace the editor. Adopt it only after matching the
+          // untouched text and every requested tile, while Send authority is still revocable.
           draft?.attachments(ownedTiles);
+          if (draft && !draft.current()) return finish(false, 'attachment-draft-changed');
           finish(true);
         }
       };

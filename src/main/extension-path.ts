@@ -28,6 +28,7 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 import { app } from 'electron';
+import { zipSync } from 'fflate';
 
 const MATERIALIZED_FINGERPRINT = '.chat-on-steroids-source';
 const PUBLISH_LAST = new Set(['manifest.json', MATERIALIZED_FINGERPRINT]);
@@ -300,7 +301,7 @@ export function extensionDir(): string | null {
  */
 function shippedExtensionDir(): string | null {
   const candidates = app.isPackaged
-    ? [() => path.join(process.resourcesPath, 'extension'), () => path.join(app.getPath('userData'), 'extension')]
+    ? [() => path.join(process.resourcesPath, 'extension')]
     : [() => path.join(app.getAppPath(), 'extension'), () => path.join(process.cwd(), 'extension')];
   for (const candidate of candidates) {
     try {
@@ -318,10 +319,9 @@ function shippedExtensionDir(): string | null {
  * time — the same file the extension's worker reports in `x-extension-build`, so the two are
  * comparable without either end hashing anything at runtime.
  *
- * Null in a development checkout that was never packaged: there is no stamp to compare, and the
- * comparisons that use this stay silent, exactly as they were before there was one. Read once
- * and remembered, because the file cannot change under a running app and this sits on the path
- * that greets every extension request.
+ * Null when no valid stamp is shipped: the UI reports that the build is unverified.
+ * Never use a mutable user-installed extension as the expected stamp. Read once
+ * and remember it for this app lifetime, keeping the bridge's hot path cheap.
  */
 let shippedStamp: string | null | undefined;
 export function shippedExtensionBuild(): string | null {
@@ -329,11 +329,45 @@ export function shippedExtensionBuild(): string | null {
   shippedStamp = null;
   try {
     const dir = shippedExtensionDir();
-    if (dir) shippedStamp = readFileSync(path.join(dir, 'build-stamp.txt'), 'utf8').trim().slice(0, 12) || null;
+    if (dir) {
+      const stamp = readFileSync(path.join(dir, 'build-stamp.txt'), 'utf8').trim();
+      if (/^[0-9a-f]{12}$/.test(stamp)) shippedStamp = stamp;
+    }
   } catch {
-    // No stamp, a damaged resource, or no Electron at all: the comparison simply says nothing.
+    // No stamp, a damaged resource, or no Electron at all: verification is unavailable.
   }
   return shippedStamp;
+}
+
+/**
+ * Recovery must export this installation's own extension, not a release from
+ * another repository that happens to have the same version. Read only the
+ * bundled source and prove that its files still agree with its build stamp.
+ */
+export function shippedExtensionArchive(): Uint8Array {
+  const dir = shippedExtensionDir();
+  const expected = shippedExtensionBuild();
+  if (!dir || !expected) throw new Error('Rebuild or reinstall this app from the fork.');
+  const files: Record<string, Uint8Array> = Object.create(null);
+  const hash = createHash('sha256');
+  const visit = (root: string, prefix = ''): void => {
+    for (const entry of readdirSync(root, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const name = prefix + entry.name;
+      const full = path.join(root, entry.name);
+      if (entry.isDirectory()) visit(full, name + '/');
+      else if (entry.isFile()) {
+        if (name === 'build-stamp.txt' || name.endsWith('.d.ts')) continue;
+        const bytes = readFileSync(full);
+        hash.update(`${name}\0`);
+        hash.update(bytes);
+        files[name] = bytes;
+      } else throw new Error('Rebuild or reinstall this app from the fork.');
+    }
+  };
+  visit(dir);
+  if (hash.digest('hex').slice(0, 12) !== expected) throw new Error('Rebuild or reinstall this app from the fork.');
+  files['build-stamp.txt'] = Buffer.from(expected + '\n');
+  return zipSync(files);
 }
 
 /** Test seam: pretend this app shipped `stamp`, or forget the remembered one with no argument. */

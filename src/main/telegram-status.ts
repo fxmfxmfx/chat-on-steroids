@@ -21,6 +21,9 @@ export interface StatusChat {
   held?: boolean;
   /** A bound ChatGPT conversation can be controlled from the phone. */
   available?: boolean;
+  /** Most recent completed turn with no newer active turn, for the topic answer mirror. */
+  completedEnd?: number;
+  startedAt?: number;
 }
 
 export type StatusText =
@@ -74,6 +77,8 @@ export function statusChatsFrom(list: readonly SessionSummary[], lookups: Status
     const card = chat.conversationId ? lookups.card(chat.conversationId) : null;
     return { sessionId: chat.id, title: chat.title, working: sessionWorkingAt({ ...chat, activityExpiresAt: lookups.activityExpiresAt(chat) }, now),
       approval: !!card && !card.answer, own: chat.origin?.kind !== 'worker', held: lookups.held?.(chat) === true, available: !!chat.conversationId,
+      ...(chat.lastTurnOutcome === 'completed' && !chat.activeTurnId && chat.lastTurnEndAt ? { completedEnd: chat.lastTurnEndAt } : {}),
+      startedAt: chat.startedAt,
       automation: goal?.enabled ? (goal.mode === 'loop' ? 'Loop' as const : 'Goal' as const) : null };
   });
 }

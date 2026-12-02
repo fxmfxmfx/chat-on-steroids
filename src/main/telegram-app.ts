@@ -5,24 +5,31 @@
 import { readDurable, writeDurableNow } from './durable.js';
 import { clearSecret, getSecret, setSecret } from './secrets.js';
 import { createTelegram, isTelegramToken, type ChatAction, type TelegramLink, type TelegramText, type TelegramView } from './telegram.js';
+import type { MobileBackend } from './telegram-mobile.js';
+import { downloadTelegramFile, uploadTelegramDocument } from './telegram-files.js';
 import { telegramStatus, type StatusChat, type StatusText } from './telegram-status.js';
 import type { MainText } from '../shared/main-texts.js';
 
 const LINK_STATE = 'telegram-link';
 /** Chats whose Goal or Loop `/pause` turned off: only these may `/resume` (2026-10-31). */
 const PAUSED_STATE = 'telegram-paused';
+const TOPICS_STATE = 'telegram-topics';
 
 export interface TelegramAppDeps {
-  fetch(url: string, init: { method: string; body: string; headers: Record<string, string>; signal?: AbortSignal }): Promise<{ status: number; json(): Promise<unknown> }>;
+  fetch(url: string, init: { method: string; body: string; headers: Record<string, string>; redirect?: 'error'; signal?: AbortSignal }): Promise<{ status: number; json(): Promise<unknown> }>;
+  fileFetch?(url: string, init: RequestInit): Promise<Response>;
+  mobile?: MobileBackend;
   log(line: string): void;
   mainText(source: MainText): string;
   /** What the person's chats are doing, for `/status` and for what `/stop`, `/pause`, `/resume` can mean. */
   chats(): Promise<Array<StatusChat & { sessionId: string }>>;
   details(): boolean;
   lastAnswer(sessionId: string): Promise<string | null>;
+  transcript?: import('./telegram.js').TelegramDeps['transcript'];
+  completedAnswer?(sessionId: string, end: number): Promise<{ id: string; text: string } | null>;
   deny(sessionId: string, cardId: string): Promise<'denied' | 'already' | 'failed'>;
   /** The app's Stop on the chat's running turn; `nothing` when none runs. */
-  stop(sessionId: string): Promise<'done' | 'nothing' | 'failed'>;
+  stop(sessionId: string, expectedTurn?: string): Promise<'done' | 'nothing' | 'failed'>;
   /** Goal or Loop off (keeping which), or back on as it was. False when the chat has no ChatGPT chat. */
   setAutomation(sessionId: string, on: boolean): Promise<boolean>;
   steer(sessionId: string, text: string): Promise<'sent' | 'queued' | 'off' | 'refused' | 'failed'>;
@@ -92,42 +99,65 @@ export function noteAutomationChanged(sessionId: string, on: boolean): void {
 }
 
 /** At startup: reads the linked account and, when there is one, starts listening. */
-export async function startTelegram(deps: TelegramAppDeps): Promise<void> {
+export async function startTelegram(deps: TelegramAppDeps, options: { listen?: boolean } = {}): Promise<void> {
   appDeps = deps;
   link = validLink(await readDurable<unknown>(LINK_STATE).catch(() => null));
   const savedPaused = await readDurable<unknown>(PAUSED_STATE).catch(() => null);
   paused = new Set(Array.isArray(savedPaused) ? savedPaused.filter((id): id is string => typeof id === 'string' && id.length <= 200).slice(-200) : []);
-  bot = createTelegram({
-    token: () => getSecret('telegramBotToken'),
-    link: () => link,
-    saveLink: async next => { await writeDurableNow(LINK_STATE, next); link = next; },
-    api: async (token, method, params, signal) => {
+  const api: import('./telegram.js').TelegramDeps['api'] = async (token, method, params, signal) => {
       // The token is part of Telegram's address: an error that quotes the address loses it here.
       const reply = await deps.fetch(`https://api.telegram.org/bot${token}/${method}`, {
-        method: 'POST', body: JSON.stringify(params), headers: { 'Content-Type': 'application/json' },
+        method: 'POST', body: JSON.stringify(params), headers: { 'Content-Type': 'application/json' }, redirect: 'error',
         signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(70_000)]) : AbortSignal.timeout(15_000)
       }).catch((error: unknown) => {
         throw new Error((error instanceof Error ? error.message : String(error)).split(token).join('<token>'));
       });
       const body = await reply.json().catch(() => null) as { ok?: boolean } | null;
-      return body && typeof body === 'object' ? body as { ok: boolean } : { ok: false, error_code: reply.status };
-    },
+      return body && typeof body === 'object' && typeof body.ok === 'boolean' ? body as { ok: boolean } : { ok: false, error_code: reply.status };
+    };
+  bot = createTelegram({
+    topicStore: { initial: await readDurable<unknown>(TOPICS_STATE, { strict: true }).catch(() => ({ unreadable: true })), save: state => writeDurableNow(TOPICS_STATE, state) },
+    token: () => getSecret('telegramBotToken'),
+    link: () => link,
+    saveLink: async next => { await writeDurableNow(LINK_STATE, next); link = next; },
+    api,
+    mobile: deps.mobile && { ...deps.mobile, setAutomation: deps.mobile.setAutomation && (async (id, mode, current) => {
+      if (!await deps.mobile!.setAutomation!(id, mode, current)) return false;
+      if (paused.has(id)) await updatePaused(id, false);
+      return true;
+    }) },
+    ...(deps.fileFetch ? {
+      download: async (file, current) => {
+        const linked = link, token = await getSecret('telegramBotToken');
+        const still = () => current() && link === linked;
+        if (!linked || !token || !still()) throw new Error('Telegram link changed');
+        return downloadTelegramFile(file, token, id => api(token, 'getFile', { file_id: id }), deps.fileFetch!, still);
+      },
+      upload: async (thread, name, bytes, current) => {
+        const linked = link, token = await getSecret('telegramBotToken');
+        const still = () => current() && link === linked;
+        if (!linked || !token || !still()) return { ok: false };
+        return uploadTelegramDocument(token, linked.chatId, thread, name, bytes, deps.fileFetch!, still);
+      }
+    } : {}),
     now: () => Date.now(),
     log: deps.log,
     status: async details => telegramStatus(await deps.chats(), details, (source: StatusText, values) => fill(deps.mainText(source), values)),
     details: deps.details,
     chats: async () => (await deps.chats()).map(chat => ({ ...chat, paused: paused.has(chat.sessionId) && chat.automation === null })),
     lastAnswer: deps.lastAnswer,
+    transcript: deps.transcript,
+    completedAnswer: deps.completedAnswer,
     deny: deps.deny,
     targets: async (action: ChatAction) => telegramTargets(action, await deps.chats(), paused),
-    act: async (action: ChatAction, sessionId: string): Promise<'done' | 'nothing' | 'failed' | 'refused'> => {
+    act: async (action: ChatAction, sessionId: string, expectedTurn?: string): Promise<'done' | 'nothing' | 'failed' | 'refused'> => {
       // Looked up now, not when the notification was sent: a reply to a worker's notification is
       // refused here, and so is a chat that was a worker meanwhile (CodeRabbit on #1990).
       const chat = (await deps.chats()).find(row => row.sessionId === sessionId);
       if (chat && chat.own === false) { deps.log(`telegram: /${action} refused: that chat is a worker`); return 'refused'; }
       // One rule for all three: a chat that is not in the list (a worker that left it) is left alone.
       if (!chat || chat.available === false) return 'nothing';
-      if (action === 'stop') return deps.stop(sessionId);
+      if (action === 'stop') return expectedTurn === undefined ? deps.stop(sessionId) : deps.stop(sessionId, expectedTurn);
       if (action === 'pause') {
         if (chat.automation === null) return 'nothing';
         // Saved first: a pause /resume cannot find again would leave the chat off for good. Kept
@@ -149,19 +179,27 @@ export async function startTelegram(deps: TelegramAppDeps): Promise<void> {
     },
     steer: async (sessionId, text) => {
       const chat = (await deps.chats()).find(row => row.sessionId === sessionId);
-      if (chat?.own === false || chat?.available === false) { deps.log('telegram: a reply was refused: that chat is unavailable'); return 'refused'; }
+      if (!chat || chat.own === false || chat.available === false) { deps.log('telegram: a reply was refused: that chat is unavailable'); return 'refused'; }
       return deps.steer(sessionId, text);
     },
     text: (source: TelegramText, values) => fill(deps.mainText(source), values),
     changed: () => { for (const listener of listeners) listener(); },
     sleep: (ms, signal) => new Promise((resolve, reject) => {
-      const timer = setTimeout(resolve, ms);
-      signal.addEventListener('abort', () => { clearTimeout(timer); reject(new Error('stopped')); }, { once: true });
+      if (signal.aborted) { reject(new Error('stopped')); return; }
+      const abort = () => { clearTimeout(timer); reject(new Error('stopped')); };
+      const timer = setTimeout(() => { signal.removeEventListener('abort', abort); resolve(); }, ms);
+      signal.addEventListener('abort', abort, { once: true });
     }),
     random: count => [...crypto.getRandomValues(new Uint8Array(count))]
   });
-  bot.start();
+  if (options.listen !== false) bot.start();
+  else bot.stop();
 }
+
+/** Coalesced by the bot; does nothing unless native topics were explicitly enabled. */
+export function noteTelegramSessionChange(ids: readonly string[]): void { bot?.sessionChanged(ids); }
+
+export function disableTelegramTopics(): Promise<void> { return bot?.disableTopics() ?? Promise.resolve(); }
 
 export function stopTelegram(): void { bot?.stop(); }
 
@@ -182,6 +220,8 @@ export async function connectTelegram(token: string): Promise<TelegramView> {
     appDeps?.log('telegram: a bot token was refused before saving: it does not look like a token from @BotFather');
     throw new Error('This does not look like a bot token. Copy it again from @BotFather: digits, a colon, then letters and digits.');
   }
+  // Stop old-account operations before replacing the token they would otherwise read.
+  if (link) await bot.disconnect();
   await setSecret('telegramBotToken', trimmed);
   try {
     return await bot.connect();
@@ -198,7 +238,7 @@ export async function disconnectTelegram(): Promise<void> {
 }
 
 /** The linked bot as a phone notification destination, or null. */
-export function telegramDestination(): { send(text: string, about?: { sessionId?: string; cardId?: string }): Promise<boolean> } | null {
+export function telegramDestination(): { send(text: string, about?: { sessionId?: string; cardId?: string; details?: boolean }): Promise<boolean> } | null {
   return bot && link ? bot : null;
 }
 

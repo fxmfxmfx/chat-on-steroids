@@ -45,10 +45,22 @@ it('keeps endpoints the system reaches directly out of the proxy', () => {
 
 it.skipIf(!builtIn)('routes fetch through the proxy, skips direct endpoints, and goes back to direct', async () => {
   const target = http.createServer((_req, res) => res.end('reached'));
-  const tunnels: string[] = [];
-  const proxy = http.createServer((_req, res) => res.end('plain'));
+  const forwarded: string[] = [];
+  // Node's proxy transport may forward HTTP absolute-form requests or use CONNECT.
+  // Both must actually reach the target, not return a fabricated proxy response.
+  const proxy = http.createServer((req, res) => {
+    const url = new URL(req.url!);
+    forwarded.push(url.host);
+    const upstream = http.request({ host: '127.0.0.1', port: (target.address() as AddressInfo).port,
+      path: url.pathname + url.search, method: req.method, headers: req.headers }, response => {
+      res.writeHead(response.statusCode!, response.headers);
+      response.pipe(res);
+    });
+    upstream.on('error', () => res.destroy());
+    req.pipe(upstream);
+  });
   proxy.on('connect', (req, socket) => {
-    tunnels.push(String(req.url));
+    forwarded.push(String(req.url));
     // Every tunnel leads to the local target, whatever host was asked for.
     const upstream = net.connect((target.address() as AddressInfo).port, '127.0.0.1', () => {
       socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
@@ -66,15 +78,15 @@ it.skipIf(!builtIn)('routes fetch through the proxy, skips direct endpoints, and
     await applyAppProxy(resolve, ['http://provider.invalid:9/v1'], {});
 
     expect(await (await fetch(`http://updates.invalid:${targetPort}/`, { signal: AbortSignal.timeout(5000) })).text()).toBe('reached');
-    expect(tunnels).toEqual([`updates.invalid:${targetPort}`]);
+    expect(forwarded).toEqual([`updates.invalid:${targetPort}`]);
     // Local servers and an endpoint the system reaches directly never see the proxy.
     expect(await (await fetch(`http://127.0.0.1:${targetPort}/`)).text()).toBe('reached');
     await fetch('http://provider.invalid:9/', { signal: AbortSignal.timeout(5000) }).catch(() => null);
-    expect(tunnels).toHaveLength(1);
+    expect(forwarded).toHaveLength(1);
 
     await applyAppProxy(async () => 'DIRECT', [], {});
     await fetch(`http://updates.invalid:${targetPort}/`, { signal: AbortSignal.timeout(5000) }).catch(() => null);
-    expect(tunnels).toHaveLength(1);
+    expect(forwarded).toHaveLength(1);
   } finally {
     await new Promise(resolve => proxy.close(resolve));
     await new Promise(resolve => target.close(resolve));

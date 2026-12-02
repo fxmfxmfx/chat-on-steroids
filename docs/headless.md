@@ -7,7 +7,7 @@ The fork retains the browser-workspace changes from `3bd7441` (2.1.57), but the 
 Requirements: Linux, Node.js 22+ (tested with Node 26.12.1), npm, Git, native build prerequisites for npm packages, `secret-tool` and an unlocked desktop Secret Service (GNOME Keyring or compatible service), Firefox/LibreWolf 140+, and your own authorized ChatGPT account and MCP setup. On Debian/Ubuntu the `secret-tool` command is supplied by `libsecret-tools`; other distributions have their own package names.
 
 ```sh
-git clone --branch headless https://github.com/fxmfxmfx/chat-on-steroids.git
+git clone --branch headless https://github.com/whenyoufind/chat-on-steroids.git
 cd chat-on-steroids
 ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm ci
 npm run headless:build
@@ -109,9 +109,27 @@ The service refuses to start while a desktop CoS process or a normal companion b
 
 For a Goal provider key, the same private stdin-based setup described above supports `key --provider openrouter` or `key --provider custom` in addition to the default OpenAI key.
 
+## Telegram mobile workspace (optional)
+
+The Node daemon uses the same Telegram backend as the desktop app: chat list, native topics, messages, model selection, Goal/Loop and worker controls, recorded answers and attachments. A bot is not configured by default. Use your own bot from @BotFather and its private chat. Stop the service from your **local terminal** before pairing; the profile lock prevents concurrent polling. A bot token must not be shared with ChatGPT or committed to Git.
+
+```bash
+rc-service --user chat-on-steroids-node stop
+cd ~/Projects/chat-on-steroids
+read -rs -p 'Telegram bot token: ' COS_BOT
+printf '\n'
+printf '%s' "$COS_BOT" | node out/headless/main.cjs telegram-link --allow-control --include-details --notifications
+unset COS_BOT
+rc-service --user chat-on-steroids-node start
+```
+
+While the link command runs, send the displayed one-time `/start CODE` to the bot in Telegram. The token is stored in the Node profile's encrypted credential store and the linked account is saved locally. `--allow-control` explicitly permits messages and control from the linked account; `--include-details` permits sharing recorded chat titles/content with Telegram; `--notifications` enables phone notifications without ntfy. Omit any opt-in you do not want on a new profile. Existing choices are retained when relinking unless the corresponding opt-in is supplied. The daemon does not measure OS idle time; the upstream notification policy treats unknown idle state as not known to be active. To revoke access or change settings, stop the service and run `telegram-unlink` (or edit `ui.phonePush` in the private config while stopped). `telegram-status` checks the stored link without polling. Never run two instances using the same bot token.
+
+Enable Topics for your bot in @BotFather, then send `/topics` in General (or `/topics all` to synchronize all eligible chats). Use `/topics off` to stop synchronization. See [Telegram mobile validation](telegram-mobile-validation.md) for the upstream manual checks. The code and automated tests do not establish that a real Telegram account has been linked or that live mobile interaction has passed.
+
 ## Scope and compatibility
 
-The daemon retains browser-based Workspace, Core files and shell, MCP, queues, planner, worker orchestration, wake-prime, durable state, skills, plugin runtime and optional local control API. The new private extension panel handles folder grants and selected worker settings. Native Desktop input, the embedded CoS browser, tray/window UI, desktop notifications, sounds, pets, Electron settings/updater and OS sleep-prevention integrations are not provided by the Node daemon. It refuses to enable native Linux Desktop or the embedded CoS browser rather than automatically approving native input. Advanced settings not exposed by the private browser panel can be edited in the Node profile's `config.json` while stopped; do not copy credentials or an entire old profile into it.
+The daemon retains browser-based Workspace, Core files and shell, MCP, queues, planner, worker orchestration, wake-prime, durable state, skills, plugin runtime and optional local control API. The new private extension panel handles folder grants and selected worker settings. Native Desktop input, the embedded CoS browser, tray/window UI, native desktop notifications, sounds, pets, Electron settings/updater and OS sleep-prevention integrations are not provided by the Node daemon. It refuses to enable native Linux Desktop or the embedded CoS browser rather than automatically approving native input. Advanced settings not exposed by the private browser panel can be edited in the Node profile's `config.json` while stopped; do not copy credentials or an entire old profile into it.
 
 The initial implementation targets Linux and is not a validated Windows or macOS build. The previous [Electron background mode](background-electron.md) remains available as a fallback. Only one should run with the normal browser/tunnel at a time.
 
@@ -132,6 +150,6 @@ The opt-in smoke creates and deletes a unique temporary profile and Secret Servi
 2. Создай отдельный профиль командой `node out/headless/main.cjs init --tunnel-id СВОЙ_ID --folder СВОЯ_ПАПКА --keep-urls`. Введи собственный ограниченный API-ключ через stdin, как показано выше. Старый профиль Electron не перезаписывается.
 3. Останови старое приложение через трей и запусти `node out/headless/main.cjs serve --show-url`. Подключи собственный Core MCP к ChatGPT. В обычной работе убери `--show-url`, чтобы не выводить секретный URL.
 4. Установи `release/firefox-node/manifest.json` через `about:debugging` в Firefox/LibreWolf. Отключи старое расширение. При запросе в Workspace/Permissions выбери новый локальный файл `browser-workspace.key`. В Permissions выставь нужное число воркеров (в исходной конфигурации было 5), wake-prime и другие настройки.
-5. Теперь работает только обычный браузер и самостоятельный Node-процесс. AppImage и Electron не требуются. Для автоматического запуска можно использовать пользовательский systemd-сервис выше.
+5. Теперь работает только обычный браузер и самостоятельный Node-процесс. AppImage и Electron не требуются. Для запуска можно использовать пользовательский OpenRC- или systemd-сервис выше. Для Telegram см. раздел Telegram mobile workspace: токен вводится в своём терминале, а не в чат.
 
 Токены, cookies, переписка, старый `secrets.bin` и приватные данные не входят в форк. Каждый пользователь сам авторизуется и выдаёт разрешения. Headless не увеличивает доступные лимиты аккаунта и не отменяет правила провайдера.

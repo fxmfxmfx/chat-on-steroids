@@ -1598,13 +1598,13 @@ describe('desktop input delivery and helper ownership', () => {
     live = await harness(`https://chatgpt.com/c/${chatA}`, {
       desktop_input: message => ({ ok: true, data: message.ack ? { ok: change !== 'cancelled' } : message.authorize ? { ok: true } : { input: claimed({ purpose: 'decision', text }) } })
     });
-    const host = live.document.querySelector('form')!;
-    const add = host.addEventListener.bind(host);
+    const page = live.document;
+    const add = page.addEventListener.bind(page);
     let trustedInput!: EventListener;
-    host.addEventListener = ((type: string, listener: EventListener, options: any) => {
+    page.addEventListener = ((type: string, listener: EventListener, options: any) => {
       if (type === 'input' && options === true) trustedInput = listener;
       add(type, listener, options);
-    }) as typeof host.addEventListener;
+    }) as typeof page.addEventListener;
     const exec = live.document.execCommand;
     live.document.execCommand = (command, showUI, value) => {
       if (command === 'delete' && change === 'native-delete-refused') return false;
@@ -1618,7 +1618,7 @@ describe('desktop input delivery and helper ownership', () => {
     const click = new Promise<void>(resolve => { clicked = resolve; });
     live.document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
       if (change === 'same-text-early') {
-        trustedInput({ isTrusted: true } as Event);
+        trustedInput({ isTrusted: true, target: page.querySelector('#prompt-textarea') } as unknown as Event);
         userTurn(live!.document, 'late-owned-user', text, { sent: false });
       } else startGenerating(live!.document, { send: false }); // Accepted before the user row exists.
       clicked();
@@ -1631,7 +1631,7 @@ describe('desktop input delivery and helper ownership', () => {
     if (change === 'same-text-edit') {
       // Exercise the existing trusted-event owner without pretending script events are trusted.
       expect(trustedInput).toBeTypeOf('function');
-      trustedInput({ isTrusted: true } as Event);
+      trustedInput({ isTrusted: true, target: composer } as unknown as Event);
     }
     if (change === 'foreign-route') live.dom.reconfigure({ url: `https://chatgpt.com/c/${chatB}` });
     if (change === 'replaced-editor') composer.replaceWith(composer.cloneNode(true));
@@ -3622,12 +3622,11 @@ describe('desktop input delivery and helper ownership', () => {
         agent: 'worker-1', ...(revival ? { conversationId: chatA } : {}) } }),
       ack: () => revival ? ackReply : ({ ok: kind !== 'rejected-ack' })
     }, (document, dom) => {
-      const host = document.querySelector('form')!;
-      const add = host.addEventListener.bind(host);
-      host.addEventListener = ((type: string, listener: EventListener, options: any) => {
+      const add = document.addEventListener.bind(document);
+      document.addEventListener = ((type: string, listener: EventListener, options: any) => {
         if (type === 'input' && options === true) trustedInput = listener;
         add(type, listener, options);
-      }) as typeof host.addEventListener;
+      }) as typeof document.addEventListener;
       document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
         dom.reconfigure({ url: `https://chatgpt.com/c/${chatA}` });
         startGenerating(document, { send: false });
@@ -3640,7 +3639,7 @@ describe('desktop input delivery and helper ownership', () => {
     };
     await settle();
     expect(composerText(live.document)).toContain('Continue exact task.');
-    if (kind === 'trusted-edit') trustedInput({ isTrusted: true } as Event);
+    if (kind === 'trusted-edit') trustedInput({ isTrusted: true, target: live.document.querySelector('#prompt-textarea') } as unknown as Event);
     if (kind === 'foreign-route') live.dom.reconfigure({ url: `https://chatgpt.com/c/${chatB}` });
     userTurn(live.document, 'late-bootstrap-user', prompt, { sent: false });
     if (kind === 'new-user') userTurn(live.document, 'later-independent-user', 'My separate message', { sent: false });

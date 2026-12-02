@@ -196,6 +196,10 @@ const entrySchema = inputArgs.extend({
     toldAt: z.number().optional() }).optional()
 });
 export type InputEntry = z.infer<typeof entrySchema>;
+/** A Telegram model selection must reach the native picker, not the current model's tool result. */
+const mobileModelInput = (row: Pick<InputArgs, 'via' | 'model' | 'reasoningEffort'>): boolean =>
+  row.via === 'telegram' && row.model !== null && row.reasoningEffort !== null;
+
 
 /**
  * Which kind of automatic send a row is for the send check (#1794), or null for one a person sent,
@@ -446,7 +450,7 @@ export function hasEligibleToolInput(sessionId: string, finishBoundary = false):
     for (const row of current) {
       // A scheduled run is owned exclusively by the browser route, including
       // when it is still 'auto' and a tool call happens before its page Send.
-      if (row.sessionId !== sessionId || row.scheduled || row.purpose === 'worker-report' || row.dueAt > Date.now()) continue;
+      if (row.sessionId !== sessionId || row.scheduled || row.purpose === 'worker-report' || row.dueAt > Date.now() || mobileModelInput(row) && row.state === 'queued') continue;
       if (row.attachments?.length && row.attachmentDelivery !== 'tool' && row.delivery !== 'tool') continue;
       if (row.mode === 'after-turn' || (row.mode === 'finish' && !finishBoundary)) continue;
       if (row.mode === 'finish' && row !== head) continue;
@@ -1299,6 +1303,10 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
     // be idle. An after-turn row would require a new completion and park forever.
     const workspaceIdleSend = options.conversationId !== undefined && requestedMode === 'after-turn' && !queuedTurn;
     if (workspaceIdleSend) input.mode = 'auto';
+    const mobileModel = mobileModelInput(input) && !finishOwner && !input.stages?.length;
+    // A turn may have begun since the remote panel was rendered. An explicit
+    // model choice always waits for its own native Send, never interrupts it.
+    if (mobileModel && input.mode === 'auto' && sourceTurn) input.mode = 'after-turn';
     let toolImages: InputImage[] | undefined;
     let injectionOwner: { conversationId: string; turnId: string } | undefined;
     // Inject now reaches the model only as a real message (see sessionInputPolicy): when the running
@@ -1325,16 +1333,16 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
       // Native files belong to the next browser message, never a tool-result injection.
       if (finishOwner) throw new Error('Automatic finish messages cannot attach files');
       if (input.mode === 'finish' || (input.mode === 'auto' && (policy?.canInject || policy?.directTurn))) input.mode = 'after-turn';
-    } else if (!scheduled && input.mode === 'after-turn' && policy?.queueAtFinish) input.mode = 'finish';
+    } else if (!scheduled && !mobileModel && input.mode === 'after-turn' && policy?.queueAtFinish) input.mode = 'finish';
     if (input.mode === 'finish' || input.stages?.length) {
       const session = input.sessionId ? await getSession(input.sessionId) : null;
       if ((input.mode === 'finish' && !session?.conversationId) || session?.origin?.kind === 'worker') throw new Error('Queue staged tasks in a normal chat');
     }
     // Unattributed work can fence browser Send without making this chat a tool recipient.
     // Leave that input neutral until the existing serialized claim selects a safe transport.
-    const transportIntent = scheduled || workspaceIdleSend ? 'browser' as const : toolDelivery ? 'tool' as const : input.attachments?.length ? 'browser' as const : input.mode === 'auto' && !finishOwner
+    const transportIntent = scheduled || workspaceIdleSend || mobileModel ? 'browser' as const : toolDelivery ? 'tool' as const : input.attachments?.length ? 'browser' as const : input.mode === 'auto' && !finishOwner
       ? policy?.canInject ? 'tool' as const : !policy || policy.browserAllowed || policy.directTurn ? 'browser' as const : undefined : undefined;
-    const directTurn = !scheduled && !workspaceIdleSend && !toolDelivery && input.mode === 'auto' && !finishOwner && input.dueAt <= Date.now() ? policy?.directTurn : null;
+    const directTurn = !scheduled && !workspaceIdleSend && !mobileModel && !toolDelivery && input.mode === 'auto' && !finishOwner && input.dueAt <= Date.now() ? policy?.directTurn : null;
     const entry: InputEntry = { ...input, ...(queuedTurn ? { queuedTurn } : {}), ...(toolImages ? { toolImages } : {}), ...(directTurn ? { directTurn } : {}),
       ...(injectionOwner ? { toolTurnId: injectionOwner.turnId } : {}), ...(transportIntent ? { transportIntent } : {}),
       ...(!scheduled && requestedMode !== input.mode ? { requestedMode } : {}), ...(finishOwner ? { finishOwner } : {}), state: 'queued', owner: null, createdAt: Date.now(), conversationId: null };
@@ -1400,7 +1408,7 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
         (row.purpose === 'rotation' && !terminal(row) && row.sendAuthorizedAt === undefined) ||
         (row.purpose === 'worker-report' && !terminal(row) && row.sendAuthorizedAt === undefined))
       ? { ...row, state: 'cancelled' as const, error: 'Replaced by your new instruction before delivery.' } : row) : current;
-    let next = append(prioritized, entry, !scheduled && input.mode === 'auto' && !finishOwner && policy?.canInject === true);
+    let next = append(prioritized, entry, !scheduled && !mobileModel && input.mode === 'auto' && !finishOwner && policy?.canInject === true);
     // A finish plan belongs to an existing session now. Publish every editable
     // checkpoint atomically; no composer text or first-send receipt owns its life.
     if (entry.mode === 'finish') next = materializeStages(next, entry);
@@ -2732,7 +2740,7 @@ export function claimBrowserInput(id: string, owner: string, conversationId: str
     // An optional checkpoint cannot make an otherwise deliverable correction too
     // large. Leave that exact head queued; never skip it to collect a later one.
     if (companion && !entry.companionInputId &&
-        (!inputArgs.shape.images.safeParse([...entry.images ?? [], ...companion.images ?? []]).success ||
+        (mobileModelInput(companion) || !inputArgs.shape.images.safeParse([...entry.images ?? [], ...companion.images ?? []]).success ||
          !inputArgs.shape.attachments.safeParse([...entry.attachments ?? [], ...companion.attachments ?? []]).success)) companion = undefined;
     const observed = session?.selectedModel?.conversationId === conversationId ? session?.selectedModel : null;
     const selection = browserInputModel(entry);
@@ -2943,7 +2951,7 @@ export function offerToolInput(sessionId: string | null | undefined, conversatio
     const prepareEntry = async (entry: InputEntry): Promise<InputEntry> => {
       // Schedules are never injected into a model response, even if a legacy or
       // externally supplied row still says `auto` or carries tool delivery state.
-      if (entry.scheduled || entry.purpose === 'worker-report') return entry;
+      if (entry.scheduled || entry.purpose === 'worker-report' || mobileModelInput(entry) && entry.state === 'queued') return entry;
       if (entry.sessionId !== sessionId || entry.dueAt > Date.now()) return entry;
       if (entry.attachments?.length && entry.attachmentDelivery !== 'tool' && entry.delivery !== 'tool') return entry;
       if (entry.delivery === 'tool' && entry.toolTurnId !== activeToolTurn) return entry;

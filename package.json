@@ -8,7 +8,9 @@
   "desktopName": "com.chatonsteroids.app.desktop",
   "main": "out/main/index.js",
   "scripts": {
+    "predev": "npm run extension:prepare",
     "dev": "electron-vite dev",
+    "prebuild": "npm run extension:prepare",
     "build": "electron-vite build",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "vitest run",
@@ -21,6 +23,7 @@
     "verify:tunnel-current": "node scripts/verify-current-tunnel.mjs",
     "hooks:install": "node scripts/install-git-hooks.mjs",
     "icon": "node scripts/make-icon.mjs",
+    "extension:prepare": "node scripts/write-extension-stamp.mjs",
     "extension:firefox:stage": "node scripts/stage-firefox-extension.mjs",
     "tunnel": "node scripts/fetch-tunnel-client.mjs",
     "rg": "node scripts/fetch-ripgrep.mjs",
@@ -47,7 +50,7 @@
     "dist:dir:linux:arm64": "node scripts/package.mjs --platform linux --arch arm64 --dir",
     "dist:dir:linux": "node scripts/package.mjs --platform linux --arch x64,arm64 --dir",
     "test:kill": "node scripts/kill-stray-vitest.mjs",
-    "headless:build": "node scripts/build-headless.mjs",
+    "headless:build": "npm run extension:prepare && node scripts/build-headless.mjs",
     "headless": "node out/headless/main.cjs",
     "headless:smoke": "node scripts/smoke-headless.mjs",
     "headless:extension": "node scripts/stage-headless-extension.mjs"

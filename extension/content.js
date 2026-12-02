@@ -683,6 +683,7 @@
   let turnSelection = null;
   // Intent only. Later exact MCP work can prove that this request did not stop the turn.
   let stopRequestedAt = 0;
+  let sendNativelyAfterStop = false;
   let recoveryStopping = false;
   /**
    * Final public ChatGPT message that already terminalised the local turn while the page's
@@ -2141,6 +2142,7 @@
     baselineMarks = [];
     stopRequestedAt = 0;
     stoppedEnd = null;
+    sendNativelyAfterStop = false;
     resumedFromStop = null;
     stallReported = false;
     fiberTerminalMessageId = null;
@@ -3206,6 +3208,7 @@
     if (newUserMessage && !generating) {
       if (!continuedTurn) steeredTurns.clear();
       openedUserMessageId = newUserMessage;
+      sendNativelyAfterStop = false;
       questionsAtGenerationOpen = new Set(observedTurns.flatMap(turn => CLF_DOM.messagesIn(turn))
         .filter(message => message.role === 'user' && message.id).map(message => message.id));
       generating = true;
@@ -8627,6 +8630,9 @@
     const button = CLF_DOM.sendButton();
     if (where.state !== 'chat' || !workspacePlainDraft(composer) || !button ||
         button.disabled || button.getAttribute('aria-disabled') === 'true') return false;
+    // After a manual Stop, let ChatGPT accept the next draft as soon as its
+    // native composer is ready, even if CoS still has the old turn recorded.
+    if (sendNativelyAfterStop && !CLF_DOM.stopButton() && !CLF_DOM.generating()) return false;
     const draft = CLF_DOM.composerLines(composer);
     if (!draft.trim()) return false;
     event.preventDefault();
@@ -13235,7 +13241,9 @@
 
   const noteStopClick = (event) => {
     const stop = CLF_DOM.stopButton();
-    if (!event.isTrusted || !stop || !(event.target instanceof Node) || !stop.contains(event.target) || stopRequestedAt) return;
+    if (!event.isTrusted || !stop || !(event.target instanceof Node) || !stop.contains(event.target)) return;
+    sendNativelyAfterStop = true;
+    if (stopRequestedAt) return;
     // A click is intent. It neither confirms provider cancellation nor makes a
     // programmatic CoS/recovery click a human action. Keep observing the turn.
     stopRequestedAt = Date.now();

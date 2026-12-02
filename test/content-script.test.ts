@@ -192,6 +192,7 @@ interface Harness {
   listenerCounts(): { runtime: number; storage: number };
   /** Invoke document capture listeners with native trust; jsdom only dispatches synthetic clicks. */
   trustedClick(target: Element): void;
+  enableWorkspaceComposer(): void;
   /** Moves the clock the script reads. Nothing else advances it between ticks. */
   advance(ms: number): void;
   close(): void;
@@ -416,6 +417,9 @@ async function harness(
         if (async !== true && !answered) resolve(undefined);
       }),
     listenerCounts: () => ({ runtime: runtimeListeners.size, storage: storageListeners.size }),
+    enableWorkspaceComposer: () => {
+      for (const listener of storageListeners) listener({ workspaceComposerEnabled: { newValue: true } }, 'local');
+    },
     trustedClick: target => {
       const click = new window.MouseEvent('click', { bubbles: true });
       const event = new Proxy(click, { get: (value, key) => key === 'isTrusted' ? true : key === 'target' ? target :
@@ -25252,6 +25256,31 @@ describe('app Stop command uses current native turn proof', () => {
   });
   // CodeRabbit on #1947: after the person's Stop, an automatic Continue that the page declines is no
   // hold to report, even while ChatGPT still shows the answer stopping.
+  it('lets the next prompt use native Send after the person stops generation', async () => {
+    live = await harness(undefined, {
+      activity: () => ({ ok: true, data: { entries: [], workspaceAvailable: true } }),
+      workspace_submit: () => ({ ok: false })
+    });
+    live.enableWorkspaceComposer();
+    await live.hook.pullActivity();
+    const send = live.document.querySelector('[data-testid="send-button"]')!;
+    const composer = live.document.querySelector('#prompt-textarea')!;
+    composer.textContent = 'Queue this draft';
+    live.trustedClick(send);
+    await settle();
+    expect(live.sent.filter(message => message.type === 'workspace_submit')).toHaveLength(1);
+
+    startGenerating(live.document);
+    live.hook.observe();
+    live.trustedClick(live.document.querySelector('[data-testid="stop-button"]')!);
+    stopGenerating(live.document);
+    composer.textContent = 'Send this directly';
+    live.trustedClick(send);
+    await settle();
+    expect(live.sent.filter(message => message.type === 'workspace_submit')).toHaveLength(1);
+    expect(composer.textContent).toBe('Send this directly');
+  });
+
   it('says nothing about an automatic Continue it declines after the person pressed Stop', async () => {
     const conversationId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', turnId = 'late-stop-turn';
     live = await harness(undefined, {

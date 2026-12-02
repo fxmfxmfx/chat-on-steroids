@@ -12,8 +12,10 @@ const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const base = process.argv[2] && fs.realpathSync(process.argv[2]);
 assert(base && /^\/gnu\/store\/[a-z0-9]+-chat-on-steroids-[\w.-]+$/.test(base), 'Pass the installed Guix package directory');
 const out = path.join(root, 'out');
-const dest = path.join(out, 'local-telegram');
-assert(!fs.existsSync(dest), 'Move the previous local-telegram candidate out of the way first');
+const name = process.argv[3] ?? 'local-telegram';
+assert(/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,80}$/.test(name) && !['main', 'renderer', 'preload'].includes(name), 'Pass a new candidate directory name under out');
+const dest = path.join(out, name);
+assert(!fs.existsSync(dest), 'Candidate already exists; choose a fresh directory name');
 assert(!/["`$\\\n]/.test(dest), 'Unsupported characters in candidate path');
 const runtime = 'lib/chat-on-steroids';
 const oldArchive = path.join(base, runtime, 'resources/app.asar');
@@ -72,6 +74,40 @@ try {
     const file = path.join(candidate, runtime, 'resources/app.asar.unpacked', name);
     assert.equal(hash(fs.readFileSync(file)), hash(asar.extractFile(repacked, name)), name);
   }
+  // The main process and browser companion must ship from the same checkout.
+  // Keep the installed runtime and all other resources; replace only this bundled extension.
+  const sourceExtension = path.join(root, 'extension');
+  const packagedExtension = path.join(candidate, runtime, 'resources', 'extension');
+  const stamp = fs.readFileSync(path.join(sourceExtension, 'build-stamp.txt'), 'utf8').trim();
+  assert(/^[0-9a-f]{12}$/.test(stamp), 'Run npm run build to prepare the extension');
+  const extensionHash = dir => {
+    const digest = createHash('sha256');
+    const walk = (folder, prefix = '') => {
+      for (const entry of fs.readdirSync(folder, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+        const name = prefix + entry.name, full = path.join(folder, entry.name);
+        if (entry.isDirectory()) walk(full, name + '/');
+        else {
+          assert(entry.isFile(), 'Unexpected extension entry: ' + name);
+          if (name === 'build-stamp.txt' || name.endsWith('.d.ts')) continue;
+          digest.update(name + '\0');
+          digest.update(fs.readFileSync(full));
+        }
+      }
+    };
+    walk(dir);
+    return digest.digest('hex').slice(0, 12);
+  };
+  assert.equal(extensionHash(sourceExtension), stamp, 'Source extension stamp mismatch');
+  const writableExtension = dir => {
+    fs.chmodSync(dir, 0o755);
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) if (entry.isDirectory()) writableExtension(path.join(dir, entry.name));
+  };
+  writableExtension(packagedExtension);
+  fs.rmSync(packagedExtension, { recursive: true, force: true });
+  fs.cpSync(sourceExtension, packagedExtension, { recursive: true, filter: file => !file.endsWith('.map') });
+  assert.equal(extensionHash(packagedExtension), stamp, 'Packaged extension stamp mismatch');
+  assert.equal(fs.readFileSync(path.join(packagedExtension, 'build-stamp.txt'), 'utf8').trim(), stamp);
+  console.log('Verified bundled companion: ' + stamp);
   fs.mkdirSync(path.join(candidate, 'bin'));
   const outer = fs.readFileSync(path.join(base, 'bin/chat-on-steroids'), 'utf8');
   let inner = fs.readFileSync(path.join(base, 'bin/.chat-on-steroids-real'), 'utf8');

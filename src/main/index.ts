@@ -2,7 +2,7 @@ import { appBrand, refreshNativeBrand } from './app-brand.js';
 import { closeRemoteSessions } from './remote/ssh.js';
 import { sendDesktopInput, stopInputStartup } from './session/start-input.js';
 import { acceptAgentMutation, measureSleepingWorkers } from './agent-admission.js';
-import { projectTopicEvent, topicImageAssets, topicImageExtension } from './telegram-transcript.js';
+import { projectTopicEvent, matchesTopicMessage, projectTopicActivity, topicHistoryText, topicImageAssets, topicImageExtension } from './telegram-transcript.js';
 import { submitMobile, type MobileWorker } from './telegram-mobile.js';
 import { stageInputAttachment } from './session/input-attachments.js';
 import { listProjects, projectWorkspace } from './projects.js';
@@ -619,13 +619,17 @@ void app.whenReady().then(async () => {
   };
   void startTelegram({
     fileFetch: (url, init) => net.fetch(url, init),
-    transcript: async (id, from) => {
+    transcript: async (id, from, since = 0, target) => {
       const session = await telegramOwnedSession(id);
       if (!session) return [];
-      const events = await readEvents(id, { from, limit: 128, kinds: ['user_message', 'assistant_message'] });
+      const events = target
+        ? await readRecentEvents(id, 1, { before: Infinity, kinds: ['user_message', 'assistant_message'], acceptEvent: event => matchesTopicMessage(target, projectTopicEvent(event, true)) })
+        : await readEvents(id, { from, limit: 128, kinds: ['user_message', 'assistant_message'] });
       const projected = await Promise.all(events.map(async event => {
         const row = projectTopicEvent(event);
-        // Keep the live mirror bounded; full retained text is available through export.
+        if (row.time >= since && row.kind === 'assistant' && event.kind === 'assistant_message' && event.message.assetId) {
+          row.text = await readOverflowText(id, event.message.assetId).catch(() => null) ?? row.text;
+        }
         return row;
       }));
       return await sameTelegramSession(id, session.conversationId) ? projected : [];
@@ -652,7 +656,40 @@ void app.whenReady().then(async () => {
           return row;
         }));
         if (!await sameTelegramSession(id, session.conversationId)) return '';
-        return rows.filter(row => row.text).map(row => (row.kind === 'user' ? 'CoS: ' : 'ChatGPT: ') + row.text).join('\n\n');
+        return topicHistoryText(rows);
+      },
+      historyPage: async (id, before) => {
+        const session = await telegramOwnedSession(id);
+        if (!session) return { text: '' };
+        const events = await readRecentEvents(id, 20, { before: before ?? Infinity, orderByOrigin: true, kinds: ['user_message', 'assistant_message'],
+          acceptEvent: event => projectTopicEvent(event, true).kind !== 'skip' });
+        const rows = await Promise.all(events.map(async event => {
+          const row = projectTopicEvent(event, true);
+          if (row.kind === 'assistant' && event.kind === 'assistant_message' && event.message.assetId) {
+            row.text = await readOverflowText(id, event.message.assetId).catch(() => null) ?? row.text;
+          }
+          return row;
+        }));
+        if (!await sameTelegramSession(id, session.conversationId)) return { text: '' };
+        return { text: topicHistoryText(rows), ...(rows.length ? { anchor: before ?? Math.max(...rows.map(row => row.origin)) + 1 } : {}), ...(rows.length === 20 ? { before: Math.min(...rows.map(row => row.origin)) } : {}) };
+      },
+      recovery: async (id, ref) => {
+        const session = await telegramOwnedSession(id);
+        if (!session) return null;
+        const [event] = await readRecentEvents(id, 1, { before: Infinity, kinds: ['user_message', 'assistant_message'],
+          acceptEvent: event => { const row = projectTopicEvent(event, true); return row.kind !== 'skip' && matchesTopicMessage(ref, row); } });
+        if (!event) return null;
+        const row = projectTopicEvent(event, true);
+        const text = event.kind === 'assistant_message' && event.message.assetId
+          ? await readOverflowText(id, event.message.assetId).catch(() => null) ?? row.text : row.text;
+        return await sameTelegramSession(id, session.conversationId) ? text ?? null : null;
+      },
+      activity: async id => {
+        const session = await telegramOwnedSession(id);
+        if (!session) return '';
+        const events = await readRecentEvents(id, 40, { kinds: ['tool_call', 'page_tool'], acceptEvent: event => projectTopicActivity(event) !== null });
+        if (!await sameTelegramSession(id, session.conversationId)) return '';
+        return events.map(projectTopicActivity).filter(Boolean).join('\n');
       },
       workers: async id => {
         const session = await telegramOwnedSession(id);
@@ -739,16 +776,6 @@ void app.whenReady().then(async () => {
           ...(session?.lastToolActivity ? { activity: session.lastToolActivity.title } : {}),
           ...(model ? { model: (telegramModels().find(m => m.id === model.model)?.label ?? model.model) + (model.reasoningEffort ? ' · ' + model.reasoningEffort : '') } : {}),
           ...(turnId ? { turnId } : {}) };
-      },
-      partial: async id => {
-        const session = await getSession(id);
-        if (!session?.conversationId || !session.activeTurnId || session.origin?.kind === 'worker' || session.origin?.kind === 'helper') return null;
-        const turnId = session.activeTurnId;
-        const [part] = await readRecentEvents(id, 1, { kinds: ['assistant_message'], acceptEvent: event =>
-          event.kind === 'assistant_message' && event.turnId === turnId && event.state === 'streaming' && !event.final && !event.retracted });
-        const current = await telegramOwnedSession(id);
-        return part?.kind === 'assistant_message' && current?.conversationId === session.conversationId && current.activeTurnId === turnId
-          ? { turnId, text: part.message.text } : null;
       },
       images: async id => (await recordedTelegramImages(id)).map((asset, i) => ({ id: asset.id, name: 'Image ' + (i + 1) + topicImageExtension(asset) })),
       image: async (id, assetId) => {

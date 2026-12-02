@@ -1,5 +1,9 @@
 <p align="center"><img src="docs/images/readme-hero.svg?v=2" width="960" alt="Turn ChatGPT into Codex-style local coding. Chat On Steroids: Your files. Your terminal. Your ChatGPT plan." /></p>
 
+## Browser-first / headless fork
+
+This branch preserves the local browser-workspace changes based on upstream `3bd7441` (2.1.57). Use the [clean installation and reproduction guide (EN/RU)](docs/headless.md) to build the fork and pair a fresh Firefox/LibreWolf profile. The download links below refer to **upstream releases**, not this fork.
+
 <p align="center">
   <a href="https://github.com/totec448-spec/chat-on-steroids/releases/latest/download/Chat-On-Steroids-Setup-x64.exe"><img src="docs/images/download-windows.svg" width="208" height="56" alt="Download for Windows x64" /></a>&nbsp;
   <a href="https://github.com/totec448-spec/chat-on-steroids/releases/latest/download/Chat-On-Steroids-macOS-arm64.dmg"><img src="docs/images/download-macos.svg" width="208" height="56" alt="Download for macOS Apple silicon" /></a>&nbsp;

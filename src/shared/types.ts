@@ -441,6 +441,8 @@ export interface MultiAgentSettings {
    * context that is about to change. Off by default; a chat with no workers is never held.
    */
   waitForSubAgents?: boolean;
+  /** Opt in to a browser-only prompt that asks an idle prime to collect newly completed worker reports. */
+  wakePrimeOnWorkerFinish?: boolean;
   /**
    * Opt into an isolated Git worktree and branch for each newly spawned worker.
    * Defaults to Off. Existing managed workers keep their exact workspace if toggled Off.

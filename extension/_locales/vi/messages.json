@@ -1225,5 +1225,15 @@
   },
   "content_revival_draft_appeared": {
     "message": "Có nội dung được nhập vào cuộc trò chuyện trong lúc chuẩn bị đánh thức worker, nên lệnh đánh thức không thay thế nó."
-  }
+  },
+  "content_workspace": { "message": "Không gian làm việc" },
+  "content_workspace_close": { "message": "Đóng không gian làm việc" },
+  "content_workspace_mode": { "message": "Send text prompts through CoS" },
+  "content_workspace_details": { "message": "Queue, workflows and subagents" },
+  "content_workspace_submitting": { "message": "Adding to queue…" },
+  "content_workspace_queued": { "message": "Queued" },
+  "content_workspace_sent": { "message": "Sent" },
+  "content_workspace_error": { "message": "Workspace: $1" },
+  "content_workspace_unconfirmed": { "message": "Queue unconfirmed. Press Send to check again." },
+  "content_workspace_busy": { "message": "CoS is busy. Your draft is still here." }
 }

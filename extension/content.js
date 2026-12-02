@@ -196,9 +196,10 @@
       return;
     }
     try {
-      const stored = await chrome.storage.local.get([RENDER_STREAM_KEY, SHOW_TIMES_KEY]);
+      const stored = await chrome.storage.local.get([RENDER_STREAM_KEY, SHOW_TIMES_KEY, 'workspaceComposerEnabled']);
       if (typeof stored[RENDER_STREAM_KEY] === 'boolean') RENDER_STREAM = stored[RENDER_STREAM_KEY];
       SHOW_TIMES = stored[SHOW_TIMES_KEY] === true;
+      workspaceComposerEnabled = stored.workspaceComposerEnabled === true;
     } catch {
       // A storage failure must not leave the renderer permanently waiting. The explicit
       // production default is ON; the popup can write the preference again on its next use.
@@ -935,16 +936,37 @@
   const sentRequests = [];
   // A Send started in this document's earlier epoch keeps its request when the first route of
   // the chat it opened advances the epoch (submittedSendLifetime holds that send through it).
-  /** ChatGPT's own answer that no account is signed in on this page; null/false when unknown. */
-  async function chatGptSignedOut() {
+  /** Read only the presence of a session, never retain or publish its credentials. */
+  async function chatGptSessionPresent() {
     try {
-      if (typeof fetch !== 'function') return false;
+      if (typeof fetch !== 'function') return null;
       const response = await fetch('/api/auth/session', { credentials: 'include', cache: 'no-store',
         signal: typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(4000) : undefined });
-      if (!response?.ok) return false;
+      if (!response?.ok) return null;
       const session = await response.json();
-      return !!session && typeof session === 'object' && !Array.isArray(session) && !session.accessToken && !session.user;
-    } catch { return false; }
+      return session && typeof session === 'object' && !Array.isArray(session)
+        ? Boolean(session.accessToken || session.user) : null;
+    } catch { return null; }
+  }
+  async function chatGptSignedOut() {
+    return (await chatGptSessionPresent()) === false;
+  }
+  // A fresh worker's editable shell can precede account hydration. Require a completed
+  // document and the same writable editor across two positive session observations.
+  // This is a bounded pre-send settling guard, not proof of the provider's internal account state.
+  async function waitForWorkerSession(current) {
+    let editor = null;
+    for (let attempt = 0; attempt < 5 && current(); attempt++) {
+      const present = await chatGptSessionPresent();
+      if (!current()) return false;
+      const next = present === true && document.readyState === 'complete' && CLF_DOM.composerWritable() &&
+        !CLF_DOM.generating() && !CLF_DOM.stopButton() && !CLF_DOM.hasComposerAttachments()
+        ? CLF_DOM.composer() : null;
+      if (next && next === editor) return true;
+      editor = next;
+      if (attempt < 4) await new Promise(resolve => setTimeout(resolve, 2000));
+    }
+    return false;
   }
   function sentRequestSince(since, sendEpoch = epoch) {
     const sent = sentRequests.find(entry => entry.epoch === sendEpoch && entry.at >= since);
@@ -1147,7 +1169,7 @@
   }
   listen(document, 'click', (event) => {
     const button = CLF_DOM.sendButton?.();
-    if (button && event.target && button.contains(event.target)) rememberUserSend();
+    if (button && event.target && button.contains(event.target) && !submitWorkspacePrompt(event)) rememberUserSend();
   }, true);
   listen(document, 'submit', (event) => {
     const composer = CLF_DOM.composer();
@@ -1164,7 +1186,9 @@
       event.key === 'Enter' &&
       !event.shiftKey &&
       !event.isComposing
-    ) rememberUserSend();
+    ) {
+      if ((event.ctrlKey || event.altKey || event.metaKey) || !submitWorkspacePrompt(event)) rememberUserSend();
+    }
   }, true);
 
   /**
@@ -1514,7 +1538,7 @@
     if (!registered || registered.ok !== true) {
       // A sleeping/reloading service worker is transient. Keep the document unregistered
       // (and therefore fail closed) for this call, but let the next observer tick retry.
-      documentReady = null;
+      if (documentReady === registration) documentReady = null;
       observed.blocked = (registered && registered.error) || 'worker_unreachable';
       return registered;
     }
@@ -2024,6 +2048,10 @@
   }
 
   function resetConversation() {
+    workspaceAvailable = false;
+    workspaceSubmission = null;
+    workspaceStatus = '';
+    workspaceDialog?.close();
     pendingResumes.clear();
     resumedOrder = 0;
     streamGone = null;
@@ -7375,6 +7403,8 @@
     try {
       const reply = await ask({ type: 'settings_get' });
       if (!alive || CLF_DOM.conversationId() || !reply || reply.ok !== true || !reply.data) return;
+      workspaceSupported = reply.data.workspaceSupported === true;
+      workspaceAvailable = false;
       context = readContext(reply.data.context) || context;
       if (typeof reply.data.followOutput === 'boolean') followOutput = reply.data.followOutput;
       if (typeof reply.data.mentionCore === 'boolean') mentionCore = reply.data.mentionCore;
@@ -7467,6 +7497,8 @@
       }
       if (!current()) return;
       const data = reply.data;
+      workspaceAvailable = data.workspaceAvailable === true;
+      workspaceSupported = data.workspaceSupported === true || workspaceAvailable;
       if (data.approvalAnswer) answerApproval(data.approvalAnswer);
       // Popup-only. `sessionId` is the app saying it has a session for this exact chat,
       // which is the difference between "delivered" and "the app is actually recording it".
@@ -8481,8 +8513,21 @@
     );
     blocked.hidden = true;
 
-    root.append(blocked, pill, button);
-    return { root, blocked, pill, text, button, cancel, meter, meterFill };
+    const workspace = document.createElement('button');
+    workspace.type = 'button';
+    workspace.className = 'clf-workspace-button';
+    workspace.hidden = true;
+    workspace.addEventListener('click', event => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.isTrusted) openWorkspace();
+    });
+    const workspaceFeedback = document.createElement('span');
+    workspaceFeedback.className = 'clf-workspace-feedback';
+    workspaceFeedback.setAttribute('role', 'status');
+    workspaceFeedback.hidden = true;
+    root.append(blocked, pill, workspaceFeedback, workspace, button);
+    return { root, blocked, pill, text, button, cancel, meter, meterFill, workspace, workspaceFeedback };
   }
 
   function currentState() {
@@ -8549,6 +8594,111 @@
    *
    * Built once and re-filled, so an open sheet survives the polls happening underneath it.
    */
+  let workspaceAvailable = false;
+  let workspaceSupported = false;
+  let workspaceComposerEnabled = false;
+  let workspaceDialog = null;
+  let workspaceSubmission = null;
+  let workspaceStatus = '';
+
+  function workspacePlainDraft(composer) {
+    return composer && !CLF_DOM.hasComposerAttachments() &&
+      !composer.querySelector('[data-prompt-link-href^="app://"], [app-mention-path], [contenteditable="false"]');
+  }
+
+  function showWorkspaceStatus(message) {
+    workspaceStatus = message;
+    renderControl();
+  }
+
+  function clearWorkspaceDraft(submission) {
+    const composer = CLF_DOM.composer();
+    if (workspacePlainDraft(composer) && CLF_DOM.composerLines(composer) === submission.draft) {
+      return CLF_DOM.insertPrompt('', true);
+    }
+    return !CLF_DOM.composerText(composer).trim() && !CLF_DOM.hasComposerAttachments();
+  }
+
+  function submitWorkspacePrompt(event) {
+    if (!event.isTrusted || event.defaultPrevented || !alive || !workspaceComposerEnabled ||
+        !workspaceAvailable || commandAttempt || pendingObjectiveSend) return false;
+    const where = composerChat();
+    const composer = CLF_DOM.composer();
+    const button = CLF_DOM.sendButton();
+    if (where.state !== 'chat' || !workspacePlainDraft(composer) || !button ||
+        button.disabled || button.getAttribute('aria-disabled') === 'true') return false;
+    const draft = CLF_DOM.composerLines(composer);
+    if (!draft.trim()) return false;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (workspaceSubmission?.pending || (workspaceSubmission?.accepted && workspaceSubmission.draft === draft)) return true;
+    if (desktopInputBusy || goalBusy || job?.busy) {
+      showWorkspaceStatus(t('content_workspace_busy', 'CoS is busy. Your draft is still here.'));
+      return true;
+    }
+
+    const submission = workspaceSubmission?.draft === draft && !workspaceSubmission.accepted ? workspaceSubmission :
+      { id: crypto.randomUUID(), dueAt: Date.now(), chat: where.id, epoch, draft, pending: false, accepted: false };
+    workspaceSubmission = submission;
+    submission.pending = true;
+    const current = () => alive && workspaceSubmission === submission && epoch === submission.epoch &&
+      CLF_DOM.conversationId() === submission.chat;
+    showWorkspaceStatus(t('content_workspace_submitting', 'Adding to queue…'));
+    void (async () => {
+      const request = { type: 'workspace_submit', id: submission.id, dueAt: submission.dueAt, text: draft, conversationId: submission.chat };
+      try {
+        const reply = await ask(request, current);
+        if (!current()) return;
+        if (reply?.ok && reply.data?.input?.id === submission.id) {
+          submission.accepted = true;
+          clearWorkspaceDraft(submission);
+          showWorkspaceStatus(t('content_workspace_queued', 'Queued'));
+        } else {
+          const error = reply?.data?.error ?? reply?.error;
+          showWorkspaceStatus(error ? t('content_workspace_error', 'Workspace: $1', [error]) :
+            t('content_workspace_unconfirmed', 'Queue unconfirmed. Press Send to check again.'));
+          if (error === 'workspace_key_missing' || error === 'workspace_key_invalid') openWorkspace();
+          if (reply?.status >= 400 && reply.status < 500) workspaceSubmission = null;
+        }
+      } catch {
+        if (current()) showWorkspaceStatus(t('content_workspace_unconfirmed', 'Queue unconfirmed. Press Send to check again.'));
+      } finally {
+        submission.pending = false;
+        if (current()) void ask({ type: 'workspace_ready' }, current);
+      }
+    })();
+    return true;
+  }
+
+  function openWorkspace() {
+    const where = composerChat();
+    if (where.state !== 'chat' || !workspaceAvailable) return;
+    closeMenu();
+    if (workspaceDialog?.open) return;
+    const dialog = document.createElement('dialog');
+    dialog.className = 'clf-workspace';
+    const title = t('content_workspace', 'Workspace');
+    dialog.setAttribute('aria-label', title);
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'clf-menu-action';
+    close.textContent = t('content_workspace_close', 'Close workspace');
+    close.addEventListener('click', () => dialog.close());
+    const frame = document.createElement('iframe');
+    frame.title = title;
+    frame.src = chrome.runtime.getURL('workspace.html') + '?chat=' + encodeURIComponent(where.id);
+    dialog.append(close, frame);
+    dialog.addEventListener('close', () => {
+      dialog.remove();
+      if (workspaceDialog === dialog) workspaceDialog = null;
+      control?.button.focus();
+    }, { once: true });
+    document.body.append(dialog);
+    workspaceDialog = dialog;
+    // A modal makes the native composer inert while the queue tries to focus it.
+    dialog.show();
+  }
+
   let menuNode = null;
   let menuOpen = false;
   /** Set while a toggle is in flight, so a second click cannot race the first one's write. */
@@ -8932,7 +9082,9 @@
     // view does not carry because they are this tab's rather than the app's. The draft is
     // deliberately absent — the textarea already holds it, and Save is kept in step by the
     // input listener, so typing a goal repaints nothing.
-    const painted = JSON.stringify([view, menuBusy, objectiveBusy, objectiveError,
+    const showWorkspace = workspaceAvailable && composerChat().state === 'chat';
+    const workspaceToggle = showWorkspace || (workspaceSupported && composerChat().state === 'new');
+    const painted = JSON.stringify([view, menuBusy, objectiveBusy, objectiveError, showWorkspace, workspaceToggle, workspaceSupported, workspaceComposerEnabled,
       goalConfig?.proLoopDelivery, goalConfig?.afterTurn]);
     // Unchanged, so the sheet on screen is already the right sheet. Only its position is
     // still worth re-deciding: the composer it hangs off moves as ChatGPT grows it.
@@ -9028,6 +9180,68 @@
       else if (view.action.action === 'cancel') void cancelCompact();
     });
     root.append(act);
+    if (workspaceToggle) {
+      const row = document.createElement('label');
+      row.className = 'clf-menu-row';
+      const label = document.createElement('span');
+      label.className = 'clf-menu-label';
+      const name = document.createElement('span');
+      name.className = 'clf-menu-name';
+      name.textContent = 'Workspace';
+      const note = document.createElement('span');
+      note.className = 'clf-menu-note';
+      note.textContent = t('content_workspace_mode', 'Send text prompts through CoS');
+      label.append(name, note);
+      const checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.checked = workspaceComposerEnabled;
+      checkbox.dataset.clfWorkspaceEnabled = '1';
+      checkbox.addEventListener('change', async event => {
+        if (!event.isTrusted) return;
+        const enabled = checkbox.checked;
+        checkbox.disabled = true;
+        try {
+          await chrome.storage.local.set({ workspaceComposerEnabled: enabled });
+          workspaceComposerEnabled = enabled;
+          workspaceStatus = '';
+          renderControl();
+        } catch {
+          checkbox.checked = workspaceComposerEnabled;
+        } finally { checkbox.disabled = false; }
+      });
+      row.append(label, checkbox);
+      root.append(row);
+    }
+    if (showWorkspace) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'clf-menu-action';
+      button.textContent = t('content_workspace_details', 'Queue, workflows and subagents');
+      button.addEventListener('click', event => {
+        event.preventDefault();
+        event.stopPropagation();
+        if (event.isTrusted) openWorkspace();
+      });
+      root.append(button);
+    }
+    if (workspaceSupported) {
+      const permissions = document.createElement('button');
+      permissions.type = 'button';
+      permissions.className = 'clf-menu-action';
+      const russian = globalThis.CLF_I18N?.language() === 'ru' || navigator.language.startsWith('ru');
+      permissions.textContent = russian ? 'Права' : 'Permissions';
+      permissions.addEventListener('click', async event => {
+        if (!event.isTrusted) return;
+        permissions.disabled = true;
+        try {
+          const reply = await ask({ type: 'workspace_permissions_open' });
+          if (reply?.ok) return closeMenu();
+        } catch { /* Leave the button available for retry. */ }
+        finally { permissions.disabled = false; }
+        permissions.textContent = russian ? 'Не удалось открыть «Права»' : 'Could not open permissions';
+      });
+      root.append(permissions);
+    }
 
     root.hidden = false;
     control.button.setAttribute('aria-expanded', 'true');
@@ -9320,6 +9534,13 @@
   function renderControl() {
     if (!control || !control.root.isConnected) return;
     const state = currentState();
+    const workspaceOn = workspaceComposerEnabled && workspaceAvailable && composerChat().state === 'chat';
+    setHidden(control.workspace, !workspaceOn);
+    setAttr(control.workspace, 'aria-label', t('content_workspace_details', 'Queue, workflows and subagents'));
+    if (control.workspace.textContent !== 'Workspace') control.workspace.textContent = 'Workspace';
+    setHidden(control.workspaceFeedback, !workspaceOn || !workspaceStatus);
+    if (control.workspaceFeedback.textContent !== workspaceStatus) control.workspaceFeedback.textContent = workspaceStatus;
+    setAttr(control.workspaceFeedback, 'title', workspaceStatus);
     const busy = state.mode === 'busy' || state.mode === 'waiting';
     setHidden(control.root, state.mode === 'hidden');
     setData(control.root, 'clfMode', state.mode);
@@ -11962,12 +12183,20 @@
    * survives that. It is a correlation id and nothing else: redeeming it needs the bearer
    * token that only the service worker holds, so a copied link is inert.
    */
+  const earlyOpeningMarker = globalThis.__CLF_OPENING_MARKER__ ?? null;
   function markerId() {
     try {
       const fromQuery = new URLSearchParams(location.search).get('clf');
-      if (fromQuery) return fromQuery;
       const hash = location.hash.startsWith('#') ? location.hash.slice(1) : location.hash;
-      return new URLSearchParams(hash).get('clf');
+      const current = new URLSearchParams(hash).get('clf');
+      if (fromQuery && current && fromQuery !== current) return null;
+      const marker = fromQuery || current;
+      // The captured root opening cannot be retargeted to a different command
+      // by subsequent URL changes in that document.
+      if (location.pathname === '/' && earlyOpeningMarker && marker && marker !== earlyOpeningMarker) return null;
+      // Keep custody of a worker's original root document if ChatGPT cleans both
+      // markers from that same URL before the idle content script runs.
+      return marker || (location.pathname === '/' ? earlyOpeningMarker : null);
     } catch {
       return null;
     }
@@ -12716,7 +12945,12 @@
     };
     if (await failIfRetargeted()) return;
     // A worker brief, Resume handoff or helper prompt never goes into an anonymous signed-out chat.
-    if (await chatGptSignedOut()) {
+    if (boot.type === 'worker' && !target) {
+      const ready = await waitForWorkerSession(stillOnTarget);
+      if (await failIfRetargeted()) return;
+      if (!ready) return void (await fail('ChatGPT account session or composer did not settle before worker send; nothing was sent'));
+      if (CLF_DOM.accountChangedNotice?.()) return void (await fail('ChatGPT account changed; nothing was sent'));
+    } else if (await chatGptSignedOut()) {
       return void (await fail(t(
         'content_delivery_signed_out',
         'ChatGPT is not signed in in this browser. Sign in to ChatGPT there, then send again.'
@@ -12749,7 +12983,12 @@
     // The deadline forbids a worker's Send, not the report of one already made: on a starved machine
     // its new chat can appear after the page's copy of the deadline, and the app takes that late
     // receipt back (#1086). A resume keeps the deadline throughout; its marker commits it instead.
-    const reportingBootstrap = boot.type === 'worker' ? () => !attempt?.cancelled && submittedLifetime()
+    let accountRejected = false;
+    const workerAccountRejected = () => {
+      if (boot.type === 'worker' && submittedLifetime() && CLF_DOM.accountChangedNotice?.()) accountRejected = true;
+      return accountRejected;
+    };
+    const reportingBootstrap = boot.type === 'worker' ? () => !attempt?.cancelled && submittedLifetime() && !workerAccountRejected()
       : () => !attempt?.cancelled && sendingBootstrap();
     // How long a worker keeps trying to report its Send: inside the fifteen minutes the app takes a late
     // start back, because a hidden tab on a starved machine can draw its new chat minutes late (#1086).
@@ -12920,6 +13159,7 @@
       // The command fails either way; that is what keeps a possible click from being replayed.
       // The draft is a separate matter: left in the box it read as a message the user still had
       // to send (#864). Clear only our own unchanged text; anything the user typed stays.
+      if (workerAccountRejected()) return void (await fail('Your account changed. Send your message again (ChatGPT rejected the worker send)'));
       await bootstrapDraft.clear();
       const notAccepted = t('content_bootstrap_send_not_accepted', 'ChatGPT did not accept the bootstrap send');
       // Refusals decided before the native Send click: nothing reached ChatGPT (#1086).
@@ -12970,6 +13210,7 @@
       found = await waitPageView(bootstrapConversation, reportingBootstrap,
         boot.type === 'worker' ? 40000 : Math.min(40000, commandWaitMs(40000, 2_000)));
     } while (!found && boot.type === 'worker' && alive && reportingBootstrap() && Date.now() < reportBy);
+    if (workerAccountRejected()) return void (await fail('Your account changed. Send your message again (ChatGPT rejected the worker send)'));
     if (!found || !reportingBootstrap()) return;
     if (boot.type === 'resume') rememberResumeGoalPending(found, boot.id);
     const report = { type: 'ack', id: boot.id, status: 'sent', conversationId: found, agent, client: RUN_ID };
@@ -13300,6 +13541,11 @@
     const storageChanged = (changes, areaName) => {
       if (!alive) return;
       if (areaName !== 'local' || !changes) return;
+      if (changes.workspaceComposerEnabled) {
+        workspaceComposerEnabled = changes.workspaceComposerEnabled.newValue === true;
+        workspaceStatus = '';
+        renderControl();
+      }
       let changed = false;
       if (changes[RENDER_STREAM_KEY]) {
         const value = changes[RENDER_STREAM_KEY].newValue;
@@ -13983,6 +14229,8 @@
   }
 
   async function acceptDesktopInput(message) {
+    const workspaceInput = workspaceSubmission?.id === message.id ? workspaceSubmission : null;
+    if (workspaceInput?.pending) return false;
     if (message.edit) return acceptEdit(message);
     if (message.branch && !message.conversationId && !await prepareBranchPage(message)) return false;
     const silencePickup = typeof message.silenceTurnId === 'string';
@@ -14043,6 +14291,12 @@
       return 'off-target';
     };
     if (!onTarget()) return false;
+    if (workspaceInput && workspaceInput.chat === target && workspaceInput.epoch === epoch) {
+      // The exact outbox offer can reconcile a lost admission response. Remove only
+      // the draft that was handed off, and wait rather than taking a newer draft.
+      workspaceInput.accepted = true;
+      if (!clearWorkspaceDraft(workspaceInput)) return held('draft-present');
+    }
     if (message.recovery && !stopRequestedAt && (!sourceUser || sourceUser !== message.recovery.questionId)) {
       return held(sourceUser ? 'recovery-question-changed' : 'recovery-question-unreadable');
     }
@@ -14188,6 +14442,10 @@
       // A chat ChatGPT deleted fails every check after it (its tab moves home); say why instead.
       const fail = async (error, detail) => {
         const why = target && deletedConversations.has(target.toLowerCase()) ? CONVERSATION_DELETED : error;
+        if (workspaceInput && workspaceSubmission === workspaceInput) {
+          workspaceSubmission = null;
+          showWorkspaceStatus(t('content_workspace_error', 'Workspace: $1', [why]));
+        }
         await ask({ type: 'desktop_input', id: input.id, owner: input.owner, fail: true, error: why, ...(detail && why === error ? { detail } : {}) }); return false;
       };
       // ChatGPT restores its shared home draft even in a newly opened input tab.
@@ -14225,7 +14483,7 @@
         return ownUnsent.includes(sendText(shown)) || ownUnsent.includes(sendText(unescapeMarkdown(shown)));
       };
       const leftover = !ownResidue && ownLeftover();
-      if ((!ownsFreshPage() && CLF_DOM.composerText(composer).trim() && !ownResidue && !leftover) || CLF_DOM.hasComposerAttachments()) return fail(t(
+      if ((input.purpose === 'worker-report' && CLF_DOM.composerText(composer).trim()) || (!ownsFreshPage() && CLF_DOM.composerText(composer).trim() && !ownResidue && !leftover) || CLF_DOM.hasComposerAttachments()) return fail(t(
         'content_delivery_existing_draft',
         'ChatGPT already contains an unsent draft. Send or clear that draft in Chrome before trying again.'
       ));
@@ -14298,6 +14556,7 @@
       // behind is not a composer that "changed". Re-read rather than reusing `ownResidue`, because
       // model selection and the writability wait sit between the two and can replace the editor.
       if (!onTarget() || (CLF_DOM.generating() && !message.directTurn) ||
+          (input.purpose === 'worker-report' && (CLF_DOM.composerText() || '').trim()) ||
           (!ownsFreshPage() && (CLF_DOM.composerText() || '').trim() &&
             sendText(CLF_DOM.composerText()) !== sendText(input.text) && !ownLeftover()) ||
           CLF_DOM.hasComposerAttachments()) return fail(t(
@@ -14415,7 +14674,7 @@
       // A person's message asking for a picture goes out without the mention (the app decides:
       // ChatGPT switches its own image tool off for a message that mentions an app).
       input.purpose === 'decision' || (input.coreMention === false && !input.recovery && !agent) ? null
-        : input.recovery || agent ? currentCoreMention()
+        : input.recovery || agent || input.purpose === 'worker-report' ? currentCoreMention()
           // Plugins replaces Core only on ordinary prompts, and only this computer's own Plugins app;
           // when that app is not found the message keeps Core rather than going out with no app.
           // `automation` is 'off' on every ordinary message; only Goal and Loop sends are automated.
@@ -14444,7 +14703,7 @@
           // question, and the continue sat in the composer until the person's next message failed
           // on "an unsent draft" (2.1.40 release round). Still uncertain, so never resent, but an
           // exact copy of it is taken out of the composer.
-          if ((input.purpose === 'rotation' || input.recovery) && onTarget() &&
+          if ((input.purpose === 'rotation' || input.purpose === 'worker-report' || input.recovery) && onTarget() &&
               sendText(CLF_DOM.composerText()) === submittedText) {
             try { await draft.clear(); } catch { /* An unclearable draft stays where it is. */ }
           }
@@ -14511,6 +14770,10 @@
         if (acknowledged !== null && acknowledged !== undefined) break;
       }
       const accepted = acknowledged?.data?.ok === true;
+      if (accepted && workspaceInput && workspaceSubmission === workspaceInput) {
+        workspaceSubmission = null;
+        showWorkspaceStatus(t('content_workspace_sent', 'Sent'));
+      }
       if (accepted && deliveredConversation && receipt.user?.id && sendingTarget() &&
           userSendReceipt === witnessedSendReceipt && witnessedSendReceipt?.text === submittedText &&
           (witnessedSendReceipt.conversationId === target ||
@@ -15140,7 +15403,7 @@
                 (terminal && expectedTerminal === fiberTerminalMessageId && fiberTurnFor(currentAssistantTurn())?.endMessageId === expectedTerminal)) && !desktopInputBusy && !modelCatalogBusy && !pluginRefreshBusy && !desktopDecision &&
               ((!commandAttempt && !commandJournalGate) || failedBootstrap) && (!message.failedCommand || failedBootstrap) &&
               queue.length === 0 && !flushWork && !!CLF_DOM.composer() &&
-              !CLF_DOM.composerText().trim() && !CLF_DOM.hasComposerAttachments() });
+              !CLF_DOM.composerText().trim() && !CLF_DOM.hasComposerAttachments() && !CLF_DOM.accountChangedNotice?.() });
         })().catch(() => sendResponse({ safe: false }));
         return true;
       }

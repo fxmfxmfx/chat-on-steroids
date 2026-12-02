@@ -58,7 +58,7 @@ export async function isPreferredBrowserRunning(
       const result = await command('ps', ['-A', '-o', 'comm='], os.tmpdir(), 5000);
       if (result.timedOut || result.truncated || result.exitCode !== 0 || !result.stdout.trim()) return null;
       const family = browser === 'firefox'
-        ? /^(?:firefox(?:-bin|-esr|-developer-edition|-nightly)?|Firefox(?: Developer Edition| Nightly)?)$/i
+        ? /^(?:firefox(?:-bin|-esr|-developer-edition|-nightly)?|Firefox(?: Developer Edition| Nightly)?|librewolf(?:-bin)?)$/i
         : browser === 'edge'
         ? /^(?:msedge|microsoft-edge(?:-(?:stable|beta|dev))?|Microsoft Edge(?: Beta| Dev| Canary)?(?: Helper.*)?)$/i
         : browser === 'brave'
@@ -78,6 +78,8 @@ export async function isPreferredBrowserRunning(
 export interface PreferredBrowserOpenOptions {
   /** Defaults to the saved ChatGPT browser choice. */
   browser?: ChatBrowser;
+  /** Open a cold Firefox worker chat away from the personal tab strip. */
+  separateWindow?: boolean;
   /** Start the owned helper without activating its Windows startup window. */
   backgroundStartup?: boolean;
   /**
@@ -173,7 +175,7 @@ export function preferredBrowserCandidates(
   if (platform === 'linux') {
     const pathValue = env.PATH ?? '';
     // Search release-channel launchers too: the companion need not be installed in Stable.
-    const names = browser === 'firefox' ? ['firefox', 'firefox-esr', 'firefox-developer-edition', 'firefox-nightly'] : browser === 'edge' ? ['microsoft-edge', 'microsoft-edge-stable', 'microsoft-edge-beta', 'microsoft-edge-dev'] : browser === 'brave' ? [
+    const names = browser === 'firefox' ? ['firefox', 'firefox-esr', 'firefox-developer-edition', 'firefox-nightly', 'librewolf'] : browser === 'edge' ? ['microsoft-edge', 'microsoft-edge-stable', 'microsoft-edge-beta', 'microsoft-edge-dev'] : browser === 'brave' ? [
       'brave-browser',
       'brave-browser-beta',
       'brave-browser-dev',
@@ -286,7 +288,7 @@ export async function openInPreferredBrowser(
   // existing instance cannot change its policy. Memory Saver exclusions alone do not
   // prevent background timer/renderer throttling of long-running orchestration tabs.
   // Firefox knows none of these Chromium switches; it gets the URL alone.
-  const args = selected === 'firefox' ? [url] : [
+  const args = selected === 'firefox' ? [...(options.separateWindow ? ['--new-window'] : []), url] : [
     ...(platform === 'win32' ? ['--disable-renderer-backgrounding', '--disable-background-timer-throttling'] : []),
     ...(options.backgroundStartup ? [`--window-size=${bounds.width},${bounds.height}`] : []),
     url

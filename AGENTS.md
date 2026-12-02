@@ -200,6 +200,7 @@ define the tool/config/wire contract. README and worklogs are secondary and can 
 | Multi-agent | On, 2 simultaneous slot-holding workers **per family**, configured hard max 8; global worker admission cap Off (`0`, configurable through 64). | Legacy absent enabled/allow-unattributed fields remain false; an absent global cap remains Off. Existing choices stay exact. |
 | Automatic worker worktrees | Off. | `multiAgent.autoWorktrees` requires explicit opt-in on fresh and migrated configs. Existing isolated worker leases retain their own workspace when the setting is disabled. |
 | Wait for sub-agents | Off. | When on, a Goal/Loop chat's next automatic step waits for the workers that exact chat started. A chat with no run, or a run with no workers, waits either way. See §16. |
+| Wake prime on worker completion | Off (`multiAgent.wakePrimeOnWorkerFinish`). | Sends one automatic collection notice to the exact open, idle prime chat for newly finished workers. Reports remain in its authenticated MCP inbox. See §16. |
 | Unattributed allowance | True on first launch. | Relaxes ambiguity fences only; known blocked/retired/superseded ownership stays enforced. |
 | Auto-select Skills | Off. | When on, ordinary human-authored input with no explicit Skill directive may select at most one managed/imported Skill whose full id/name/display name is literally present after case and hyphen/whitespace normalization. Recognized Japanese particles may touch the full name; other word continuations and outer hyphen-joined compounds do not count as that name. Direct English/Japanese usage exclusions next to a name suppress that Skill, including coordinated lists and conflicting positive mentions. This is literal routing, not topic or general natural-language intent classification. If multiple matches remain or no name is present, nothing is selected; explicit `/id` or `/prompt id` always wins. |
 | Strict chat allowlist | Off. | When on, every model-facing tool call needs exact attribution. Existing/direct browser chats require explicit Trust from the chat list. A fresh chat opened by the CoS composer gains an explicit Trust entry only after its exact opening row authoritatively binds to the new conversation. Broker-owned workers follow their exact owning prime and a committed Compact & Resume successor follows its durable source lineage. Block still wins, revocation is dynamic, and unattributed calls are refused even when the ordinary unattributed allowance is on. |
@@ -326,6 +327,29 @@ Continuation restore follows swarm restore because it may repair prime ownership
 hooks precede browser traffic. Then the secure window/tray, bridge for recording or agents,
 the opt-in local control API, optional connector
 auto-connect and updater lifetime begin.
+The local browser-workspace launch uses `COS_BROWSER_WORKSPACE=1` with `--background`.
+It starts the connector and leaves the main desktop window closed. Tray Open still opens the
+native configuration and UI. In a recorded normal chat the companion settings reveal Workspace.
+The Workspace checkbox in the companion settings routes trusted native text sends in recorded
+chats through the existing outbox. The first message in a new chat and drafts with native uploads
+or explicit app mentions use ChatGPT's ordinary send. Keep the current draft until admission
+and clear only its unchanged contents; retries reuse the same input id. The queue, workflow and
+subagent controls run in an extension-origin iframe accessible from the composer.
+Both paths require the private `browser-workspace.key` in the app profile in addition to the
+companion bearer token. Only the exact registered document may queue its own native draft, and
+other workspace actions require the extension-owned frame. Keep the key and private queue data
+out of the web page and diagnostics. Workflow drafting uses the app's selected planner backend
+and the existing checkpoint delivery contract.
+The companion gear also opens a private extension window for approved folders. Listing, granting
+and revoking permissions require both bridge credentials and do not depend on a conversation.
+Folder changes use the same canonical paths, overlap checks and config as the desktop Folders card.
+
+With the browser workspace and Firefox selected, fresh workers and revivals use a separate
+window in the signed-in Firefox profile. An available Gecko companion owns the window and its
+tabs; a cold launch asks Firefox for a new window. The same browser profile keeps its login, and
+Firefox selection on Linux also recognizes LibreWolf. Worker handouts and redeems require that
+Gecko companion, while planner helpers and Compact & Resume keep their own routing.
+
 The current first-window model-discovery exception is noted in §21.
 A restored catalog is observed again only on Refresh, after a send whose model could not be
 confirmed, or once per saved Settings choice it does not offer (Goal helper, default worker:
@@ -3878,6 +3902,13 @@ durable intent to an exact tab/document lease, page execution, durable receipt a
 `DurableCommandRecord` restores valid owner + `claimedAt`; it is not merely an unowned queue.
 Command token, document id, navigation epoch, lease and underlying operation must all agree.
 
+For fresh root-page commands, `opening-marker.js` captures the URL marker in the isolated
+world at document_start; the recorder can retain it when ChatGPT cleans the same document's
+URL. Conflicting query/fragment markers or a replacement root marker are refused. A speculative
+loading tombstone for the same registered document is retryable during the existing bounded
+redeem handshake, but never grants authority while navigation is unresolved. Retired documents,
+foreign targets and stale epochs remain terminal; the app's original deadline is unchanged.
+
 Opening authority is spent at handout, before asynchronous tab creation/hydration. An elected
 tab that is loading, temporarily unreachable or user-closed does not authorize another opening.
 Extension elections/opening checkpoints survive suspension; deferred command ACK custody also
@@ -4606,6 +4637,14 @@ still recover a worker put to sleep only because it went quiet. No second durabl
 Invited workers retain the existing bootstrap deadlines. A waking worker has one absolute
 three-minute delivery attempt; only proven delivery grants the existing additional silence
 budget. Redeeming does not renew the deadline, and expiry never authorizes another send.
+Fresh workers also wait before insertion for a complete document and the same writable
+composer across two positive session-presence probes two seconds apart (at most five probes,
+under the existing command deadline). No credentials or account identifiers leave the probe.
+This settling guard does not prove ChatGPT's internal account hydration. Its native
+"Your account changed. Send your message again" card is an explicit terminal rejection,
+not an automatic Retry or a successful binding of the optimistic local-chatgpt route.
+The worker reports that reason promptly and leaves the rejection for inspection; it does not
+click Send or Retry again. Existing wake, resume and ordinary desktop send policy is unchanged.
 Timer and maintenance expiry share the same claim-based diagnostic and retain specific errors.
 The page reports how far it got with `/commands/step` (`{ id, client, step }`), step names only:
 `revival-busy`, `revival-draft` or `revival-editor` before redeem (a wake held by a chat still
@@ -4805,6 +4844,15 @@ the page asking is the return that clears the dismissal.
 The wait cannot starve the reports it is waiting for: worker reports reach their prime through
 the kernel's caller offer, never through the browser outbox. `/goal/draft` needed no change; it
 already answers `409 chat_still_working` and the extension already retries that code.
+
+With Wake prime on worker completion enabled, committed non-reviewer completion reports receive
+durable wake IDs. The chosen browser's status pass may file one fixed, browser-only collection
+notice for pending IDs when the exact prime is open and settled. The notice never contains report
+text or acknowledges a report; the prime collects reports with `agents status`. The durable outbox
+commits before marking the IDs queued, and a repeated pass recognizes the existing row. An offered
+report, disabled setting, stopped/blocked/dismissed or superseded chat prevents a new send. Existing
+user input takes priority, and the companion must not open another tab, interrupt generation or
+replace a draft for this notice. Normal send authorization and receipt handling still apply.
 
 The app's configurable worker capacity is distinct from the coding agent's delegation policy
 in §19. Do not infer permission to launch development subagents from a product feature toggle.

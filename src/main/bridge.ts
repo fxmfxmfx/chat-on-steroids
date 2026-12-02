@@ -1,3 +1,4 @@
+import { browserWorkspace, browserWorkspaceAvailable, browserWorkspacePermissions, workspaceWorkerWindow } from './browser-workspace.js';
 import { modelSelectionDiagnostic, type ModelSelectionDiagnostic } from '../shared/model-selection-diagnostic.js';
 import { nextWorkerArchive, onWorkerChatReady, readyForWake, settleWorkerArchive } from './worker-archive.js';
 import { considerTurnRotation, noteRotationDeclined, noteStopFallback, stopFallbackDue, type RotationDeps } from './turn-rotation.js';
@@ -27,7 +28,7 @@ import { STUCK_SUMMARY_MS } from '../shared/session.js';
 import { messageReferences } from '../shared/session.js';
 import { turnTrace } from '../shared/turn-trace.js';
 import { checkAutomaticSend, SEND_CHECK_RETRY_MS } from './send-check.js';
-import { publishBrowserDecision, authorizeBrowserInput, sessionInputPolicy, collectRecordedBrowserDecision, fileRotationInput, fileRotationContinueAfterStop, rotationDelivery, withdrawUnsentRotation, type InputActivity } from './session/input.js';
+import { publishBrowserDecision, authorizeBrowserInput, sessionInputPolicy, collectRecordedBrowserDecision, fileRotationInput, fileRotationContinueAfterStop, rotationDelivery, withdrawUnsentRotation, fileWorkerReportInput, type InputActivity } from './session/input.js';
 import { afterCallsAnswered, callHoldOpen, holdCalls } from './rotation-hold.js';
 import { authorizedPluginRefreshPublications, hasRequestedPluginRefresh, pendingPluginRefreshes, claimPluginRefresh, requireManualPluginRefresh, completePluginRefresh, failPluginRefresh } from './plugin-refresh.js';
 import { attachBrowserWake, wakeActivityWork, wakeBrowserWork } from './browser-wake.js';
@@ -201,6 +202,8 @@ import { ownCoreHint,
   onSwarmEnd,
   pendingWorkerRevivals,
   pendingWorkerSpawns,
+  pendingPrimeCompletionWakes,
+  markPrimeCompletionWakesQueued,
   primeConversationGone,
   primeConversation,
   workerBootstrapWorktreeIdentity,
@@ -540,7 +543,8 @@ const HELD_INPUT_REASONS: Record<string, string> = {
   'recovery-question-unreadable': 'its last question cannot be read on the page, so this automatic Continue cannot be matched to it',
   'recovery-not-ready': 'the page could not yet prove the turn this automatic Continue answers is unfinished',
   'no-composer': 'the page shows no message box',
-  'composer-hidden': 'its message box is covered or cannot be typed into'
+  'composer-hidden': 'its message box is covered or cannot be typed into',
+  'draft-present': 'a newer draft is still in its message box'
 };
 /** When each page-note was last logged, by chat and heading (see `/page-note`). */
 const pageNotesLogged = new Map<string, number>();
@@ -763,6 +767,14 @@ function staleCompanion(req: http.IncomingMessage): boolean {
  * still open with the extension) takes no new work: every new chat opened a tab there. It keeps
  * recording and stopping what the person opens in it. Without the built-in browser it works on.
  */
+function workerCommand(spec: CommandSpec): boolean {
+  return spec.type === 'worker' || spec.type === 'revive';
+}
+
+function mayTakeWorkers(req: http.IncomingMessage): boolean {
+  return !workspaceWorkerWindow() || (req.headers['x-extension-host'] === 'browser' && geckoExtension(req));
+}
+
 function notChosenBrowser(req: http.IncomingMessage): boolean {
   return getConfig().ui.chatBrowser === 'cos' && req.headers['x-extension-host'] !== 'cos' && cosExtensionPresent();
 }
@@ -3712,10 +3724,12 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const live = liveConversations();
     let openConversations: string[] = [];
     let stalledConversations: string[] = [];
+    let supportsCompletionWake = false;
     let revealRequested = false;
     let imageExportRequested = false;
     if (req.method === 'POST') {
-      const body = await readBody(req) as { openConversations?: unknown; stalledConversations?: unknown; updateHold?: unknown; canReveal?: unknown; canExportImages?: unknown; chatGptSignedIn?: unknown; chatgptAccess?: unknown };
+      const body = await readBody(req) as { openConversations?: unknown; stalledConversations?: unknown; updateHold?: unknown; canReveal?: unknown; canExportImages?: unknown; chatGptSignedIn?: unknown; chatgptAccess?: unknown; supportsCompletionWake?: unknown };
+      supportsCompletionWake = body?.supportsCompletionWake === true;
       if (!Array.isArray(body?.openConversations) || body.openConversations.length > 10_000 || body.openConversations.some(id => !conversationId(id))) {
         return json(res, 400, { error: 'invalid_open_conversations' }, origin);
       }
@@ -3765,9 +3779,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (repairHeld) noteRepairHeld(repairHeld.slice(0, 64), url.searchParams.get('why'));
     const repairCleared = url.searchParams.get('repairCleared');
     if (repairCleared) noteRepairCleared(repairCleared.slice(0, 64));
-    const revivals = pendingBrowserRevivals();
+    const revivals = mayTakeWorkers(req) ? pendingBrowserRevivals() : [];
     const revival = revivals[0] ?? null;
-    const inputRows = await listInputs();
     const browser = browserOf(req);
     if (browser) browserSeenAt.set(browser, Date.now());
     if (browser && req.method === 'POST') browserChats.set(browser, openSet);
@@ -3783,6 +3796,23 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     // then refused their pages (VM, 2026-10-19).
     const refusedAsStale = staleCompanion(req);
     const takesWork = !otherBrowser && !refusedAsStale;
+    const takesRevivals = takesWork && mayTakeWorkers(req);
+    // Completion notices go only to a currently open prime in the chosen browser.
+    // An idle prime never needs to be reopened merely to collect a report.
+    if (takesWork && supportsCompletionWake && getConfig().multiAgent.wakePrimeOnWorkerFinish === true) {
+      for (const id of openSet) {
+        const ids = pendingPrimeCompletionWakes(id);
+        if (!ids.length || chatIsWorking(id) || runningToolCalls(id) > 0 || stopRequestedFor(id) ||
+            stalledConversations.includes(id) || tunnelRouteSettling()) continue;
+        try {
+          const session = await findSessionByConversation(id, { requireUnique: true });
+          if (!session || continuationForSession(session.id)) continue;
+          const covered = await fileWorkerReportInput(session.id, id, ids);
+          if (covered.length) await markPrimeCompletionWakesQueued(id, covered);
+        } catch (error) { logWarn(`Worker completion notice could not be queued: ${error instanceof Error ? error.message : String(error)}`); }
+      }
+    }
+    const inputRows = await listInputs();
     const pendingInputs = otherBrowser ? [] : await pendingBrowserInputs();
     const pendingIds = new Set((await pendingBrowserInputs()).map(input => input.id));
     for (const id of openingCustody.keys()) if (!pendingIds.has(id)) openingCustody.delete(id);
@@ -3813,6 +3843,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         // An existing chat waits out a new tunnel-client's takeover, or its next call waits ~2 min (#1220).
         inputs: [...pendingInputs.filter(input => !refusedAsStale && (!input.conversationId || input.directTurn || runningToolCalls(input.conversationId) === 0) &&
             (!input.conversationId || !tunnelRouteSettling()) &&
+            (!input.existingOnly || (supportsCompletionWake && !!input.conversationId && openSet.has(input.conversationId))) &&
             !inputHeldElsewhere(input, browser, chosenBuiltIn)),
           ...inputRows.filter(row => row.lifetime === 'temporary-planner' && ['sent', 'cancelled', 'failed'].includes(row.state))
             // After Send, ChatGPT moves a helper to /c/<id>?temporary-chat=true without its cos-input
@@ -3827,25 +3858,26 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
             Date.now() - row.createdAt < CANCELLED_OPENING_CLOSE_MS)
             .map(row => ({ id: row.id, conversationId: null, opening: true, close: true })))],
         background: getConfig().ui.backgroundChats === true,
+        workerWindow: workspaceWorkerWindow() && mayTakeWorkers(req),
         // #128: where the companion puts background tabs. Unknown or absent means the window.
-        backgroundPlacement: getConfig().ui.backgroundPlacement === 'group' ? 'group' : 'window',
+        backgroundPlacement: !workspaceWorkerWindow() && getConfig().ui.backgroundPlacement === 'group' ? 'group' : 'window',
         browserOnly: getConfig().ui.browserOnly === true,
         browserWorkArea: currentBrowserWorkArea(),
         browserWindowBounds: browserWindowBounds(),
         commands: commands.length,
         // Rendering custody follows the actual command ledger, including its retirement.
         commandIds: commands.map(command => command.id),
-        revival: takesWork ? revival : null,
-        revivals: takesWork ? revivals : [],
+        revival: takesRevivals ? revival : null,
+        revivals: takesRevivals ? revivals : [],
         // A repair report is answered with no work: its reply is not read, and a placement handed
         // here would be consumed and never placed (CodeRabbit on #2079).
-        placement: takesWork && !repairFailed && !repairHeld && !repairCleared ? pendingBrowserPlacement(null, browser) : null,
+        placement: takesWork && !repairFailed && !repairHeld && !repairCleared ? pendingBrowserPlacement(null, browser, mayTakeWorkers(req)) : null,
         ...(canReveal ? { reveals: takeReveals(browser) } : {}),
         ...(follow ? { follow } : {}),
         ...(req.method === 'POST' && imageExportRequested ? { imageExports: pendingImageExports() } : {}),
         // A failure report closes this request. Reissuing the repair in the same response would
         // replace the visible failure with "Trying" before a renderer could ever observe it.
-        repairs: repairFailed || repairHeld || repairCleared ? [] : await takePendingRepairs(Date.now(), browser, takesWork, chosenBuiltIn),
+        repairs: repairFailed || repairHeld || repairCleared ? [] : await takePendingRepairs(Date.now(), browser, takesWork, chosenBuiltIn, mayTakeWorkers(req)),
         ...tabPolicy,
         recoveryMonitoring: browserRecoveryMonitoring(),
         // A newer extension build ships with this app. The extension reloads into it on its own
@@ -3899,15 +3931,28 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     return json(res, 200, { ok: true, ended }, origin);
   }
 
+  if ((route === '/workspace' || route === '/workspace-permissions') && req.method === 'POST') {
+    if (staleCompanion(req) || !mayTakeWorkers(req)) return json(res, 403, { error: 'wrong_workspace_browser' }, origin);
+    let request: unknown;
+    try { request = await readBody(req, route === '/workspace' ? 192 * 1024 : 32 * 1024); }
+    catch (error) {
+      if ((error as Error).message === 'body_too_large') return tooLarge(res, origin);
+      return json(res, 400, { error: 'bad_request' }, origin);
+    }
+    const reply = await (route === '/workspace' ? browserWorkspace(request) : browserWorkspacePermissions(request));
+    return json(res, reply.status, reply.body, origin);
+  }
+
   // Worker chats archived in ChatGPT from one of the browser's ChatGPT tabs (#1460), and restored
   // before a wake (#1701). A restore travels as `unarchive`: an extension that predates it reads
   // no chat to archive and leaves the job for a newer one.
   if (route === '/worker-archive/next' && req.method === 'POST') {
-    const job = nextWorkerArchive();
+    const job = mayTakeWorkers(req) ? nextWorkerArchive() : null;
     if (job && !job.archive) return json(res, 200, { conversationId: null, unarchive: job.conversationId }, origin);
     return json(res, 200, { conversationId: job?.conversationId ?? null }, origin);
   }
   if (route === '/worker-archive/result' && req.method === 'POST') {
+    if (!mayTakeWorkers(req)) return json(res, 403, { error: 'wrong_worker_browser' }, origin);
     const raw = await readBody(req);
     const body = raw && typeof raw === 'object' ? raw as Record<string, unknown> : {};
     const id = conversationId(body['conversationId']);
@@ -4108,6 +4153,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const found = [...repairsInFlight].find(([, repair]) => repairNeedsClaim(repair) && repair.token === token && repair.state === 'handed');
     if (!found) return json(res, 200, { allowed: false }, origin);
     const [conversationId, repair] = found;
+    if (!mayTakeWorkers(req) && isWorkerConversation(conversationId)) return json(res, 200, { allowed: false }, origin);
     // A browser that is not the chosen one takes no new work (#1516), except thawing its own frozen
     // tab: only the browser holding that tab can, and it opens nothing new (CodeRabbit on #1963).
     if (unchosen && !holdsStalledTab(repair, conversationId, browserOf(req))) {
@@ -4514,6 +4560,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const retiredWorker = retiredWorkerForConversation(id);
     // A page in a browser that may not take new work is handed no tab to open (#1852).
     const opensWork = opensNewWork(req, '/activity', id);
+    const opensRevivals = opensWork && mayTakeWorkers(req);
     const superseded = await conversationWasSuperseded(id);
     /**
      * What is driving this chat, which is not a fact about the recorder.
@@ -4526,6 +4573,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
      * never told that what is driving it is unknown.
      */
     const astraSession = await findSessionByConversation(id, { requireUnique: true });
+    const workspaceSupported = browserWorkspaceAvailable() && mayTakeWorkers(req);
+    const workspaceAvailable = workspaceSupported && !superseded &&
+      astraSession?.conversationId === id && astraSession.origin?.kind !== 'worker' &&
+      astraSession.origin?.kind !== 'helper' && !isChatBlocked(id);
     // ChatGPT's own tool approval card on this page: see approval-wait.ts. Older extensions omit it.
     const pageApproval = url.searchParams.get('approval');
     // The page's word on an answer the person gave in the app, then the card it shows now.
@@ -4629,6 +4680,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         200,
         {
           sessionId: null,
+          workspaceAvailable, workspaceSupported,
           entries: [],
           stream: [],
           userAnchors: [],
@@ -4876,6 +4928,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       200,
       {
         sessionId: live.sessionId,
+        workspaceAvailable, workspaceSupported,
         generating: hasActivityDeadline ? activityCurrent && live.generating : live.generating,
         // What the *currently attached* chat is carrying, not what the local session has
         // accumulated over its whole life. A session that has been compacted keeps its
@@ -4964,14 +5017,14 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         // inspect Chrome's real tab set, routes it to that tab before it considers opening one.
         // Returning the same inert id here makes a live page the fast path; /status remains the
         // service-worker/restart path. Redeem is still the exclusive ownership boundary.
-        revival: opensWork ? pendingBrowserRevival() : null,
-        revivals: opensWork ? pendingBrowserRevivals() : [],
+        revival: opensRevivals ? pendingBrowserRevival() : null,
+        revivals: opensRevivals ? pendingBrowserRevivals() : [],
         // Recovery only. A placement is normally collected by the `/compact` reply that
         // produced it; this is where it is still found if that reply never reached the page —
         // a navigation, a dropped socket — so a lost response becomes a correctly placed tab
         // rather than an OS open in whichever window happened to have focus. Same one-shot:
         // whoever collects it first is the one that opens it.
-        placement: opensWork ? pendingBrowserPlacement(id) : null,
+        placement: opensWork ? pendingBrowserPlacement(id, null, !workspaceWorkerWindow()) : null,
         // Browser recovery is delivered by /status, whose service-worker caller can scan every
         // actual ChatGPT tab immediately before deciding exact reload vs exact open. Keeping it
         // out of this document-local feed also lets a dead content script be recovered.
@@ -5708,6 +5761,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       200,
       {
         context: contextView(),
+        workspaceSupported: browserWorkspaceAvailable() && mayTakeWorkers(req),
         followOutput: getConfig().ui.followOutput !== false,
         mentionCore: getConfig().ui.mentionCore !== false,
         mentionPlugins: getConfig().ui.mentionPlugins === true,
@@ -5896,6 +5950,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   // no command text and acquires no owner/lease: it is only a freshness fence for recovery
   // markers that can outlive the command they once referred to.
   if (route === '/commands/revivals/pending' && req.method === 'POST') {
+    if (!mayTakeWorkers(req)) return json(res, 200, { pending: [] }, origin);
     let body: Record<string, unknown>;
     try {
       body = (await readBody(req)) as Record<string, unknown>;
@@ -5924,7 +5979,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       if (!revival || revival.conversationId !== reportedConversation) continue;
       pending.push(wanted);
     }
-    return json(res, 200, { pending }, origin);
+    return json(res, 200, { pending, ...(workspaceWorkerWindow() ? { workerWindow: true } : {}) }, origin);
   }
 
   // The targeted-open path: one page, opened by the app, redeeming the one command the
@@ -5954,6 +6009,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       // does nothing, which is the point: a stale marker must never type anything.
       return json(res, 404, { error: 'no_such_command' }, origin);
     }
+    if (!mayTakeWorkers(req) && workerCommand(command.spec)) return json(res, 409, { error: 'wrong_worker_browser' }, origin);
     if (command.spec.type === 'stop') {
       if (!client || Date.now() - command.createdAt >= STOP_COMMAND_TIMEOUT_MS || reportedConversation !== command.spec.conversationId || !await stopCommandCurrent(command.spec))
         return json(res, 409, { error: 'stop_turn_changed' }, origin);
@@ -6202,7 +6258,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const command = commands.find(entry => entry.id === body['id']);
     // A wake reports its wait before it redeems, so it has no owner yet; every later step needs one.
     const allowed = step && REVIVAL_WAIT_STEPS.has(step) ? command?.owner === null : command?.owner != null && command.owner === body['client'];
-    if ((!step && !diagnosticOnly) || !command || !allowed) return json(res, 200, { ok: false }, origin);
+    if ((!step && !diagnosticOnly) || !command || !allowed || (!mayTakeWorkers(req) && workerCommand(command.spec))) return json(res, 200, { ok: false }, origin);
     if (diagnosticOnly && (!command.progress?.step || REVIVAL_WAIT_STEPS.has(command.progress.step))) return json(res, 200, { ok: false }, origin);
     // Telemetry returns before execution progress can renew any deadline.
     if (diagnosticOnly) return json(res, 200, { ok: observeModelSelection(command, body.modelSelection) }, origin);
@@ -6276,6 +6332,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       return json(res, 200, receiptReply(priorReceipt), origin);
     }
     const ownedCommand = commands.find((command) => command.id === id) ?? null;
+    if (ownedCommand && (!mayTakeWorkers(req) && workerCommand(ownedCommand.spec))) return json(res, 409, { error: 'wrong_worker_browser' }, origin);
     // Every current page echoes its per-document client. If its command has already expired,
     // been cancelled or been superseded, accepting the late ACK as success strands a real
     // tab whose model can never be bound to the worker/session it was opened for. Legacy
@@ -8041,7 +8098,7 @@ function queueResumeCommand(sessionId: string, token: string): Command {
  * a build with no window (or a test) simply falls back to the polling path instead of
  * having a browser-launching side effect nobody asked for.
  */
-let openInBrowser: ((url: string) => Promise<void>) | null = null;
+let openInBrowser: ((url: string, separateWindow?: boolean) => Promise<void>) | null = null;
 
 /**
  * How long one cold browser start is given to show up before another may be attempted.
@@ -8087,7 +8144,7 @@ function deliverAfterLaunchWindow(now = Date.now()): void {
   browserLaunchTimer.unref?.();
 }
 
-export function setBrowserOpener(open: ((url: string) => Promise<void>) | null): void {
+export function setBrowserOpener(open: typeof openInBrowser): void {
   openInBrowser = open;
 }
 
@@ -8319,7 +8376,7 @@ async function captureCompactionBrief(
       commandId: command?.id ?? null,
       // Chat B, for A's own browser to open in A's own window. Null whenever delivery
       // already opened it through the OS, which is every path that has no page to tell.
-      placement: collectPlacement ? pendingBrowserPlacement(conversationId) : null,
+      placement: collectPlacement ? pendingBrowserPlacement(conversationId, null, !workspaceWorkerWindow()) : null,
       job: resumeJobFor(sessionId)
     }
   };
@@ -8368,7 +8425,7 @@ function offerPlacement(command: Command): boolean {
   const worker = command.spec.type === 'worker' && browserWakeConnected();
   const held = command.spec.type === 'resume' && home !== null && chatHolders(home).length > 0;
   if (!worker && !held && (!home || home !== placementCollector)) return false;
-  command.placement = { conversationId: home, background: worker && getConfig().ui.backgroundChats === true };
+  command.placement = { conversationId: home, background: worker && (workspaceWorkerWindow() || getConfig().ui.backgroundChats === true) };
   if (worker || (held && home !== placementCollector)) wakeBrowserWork();
   return true;
 }
@@ -8378,11 +8435,11 @@ function offerPlacement(command: Command): boolean {
  * collects the placement for its own chat; a browser's maintenance pass collects a worker's, and
  * a replacement's only while that browser holds the replacement's source chat.
  */
-function pendingBrowserPlacement(conversationId: string | null, browser: string | null = null): {
+function pendingBrowserPlacement(conversationId: string | null, browser: string | null = null, takesWorkers = true): {
   id: string; model: string | null; reasoningEffort: ReasoningEffort | null;
-  background?: true; active: boolean; homeConversationId: string | null; project: string | null;
+  background?: true; workerWindow?: true; active: boolean; homeConversationId: string | null; project: string | null;
 } | null {
-  const command = commands.find(entry => entry.owner === null && entry.placement &&
+  const command = commands.find(entry => entry.owner === null && entry.placement && (takesWorkers || !workerCommand(entry.spec)) &&
     (entry.placement.conversationId === conversationId || (conversationId === null && (entry.spec.type === 'worker' ||
       (entry.spec.type === 'resume' && browser !== null && entry.placement.conversationId !== null &&
         chatHolders(entry.placement.conversationId).includes(browser))))));
@@ -8398,7 +8455,8 @@ function pendingBrowserPlacement(conversationId: string | null, browser: string 
     id: command.id, model: worker ? spec.model : selection?.model ?? null,
     reasoningEffort: worker ? spec.reasoningEffort : selection?.reasoningEffort ?? null,
     active: !worker, homeConversationId: placement.conversationId, project: commandProject(command),
-    ...(placement.background ? { background: true as const } : {})
+    ...(placement.background ? { background: true as const } : {}),
+    ...(worker && workspaceWorkerWindow() ? { workerWindow: true as const } : {})
   };
 }
 
@@ -11977,7 +12035,8 @@ async function takePendingRepairs(
   /** Whether this browser may claim what it is offered; only its offers count toward the no-page budget. */
   canClaim = true,
   /** The chosen built-in browser, which takes a repair over from a browser that is not chosen (#1960). */
-  chosen = false
+  chosen = false,
+  takesWorkers = true
 ): Promise<Array<{ conversationId: string; token: string; reason: Repair['reason']; focus: boolean }>> {
   retireSpentRepairs();
   const pickupFloor = pickupWatchFloor;
@@ -12050,6 +12109,7 @@ async function takePendingRepairs(
     continueFollows?: boolean;
   }> = [];
   for (const [conversationId, repair] of repairsInFlight) {
+    if (!takesWorkers && isWorkerConversation(conversationId)) continue;
     // Another browser holds this chat. Offered here, a reload finds no tab and opens a copy. Not for
     // the chosen built-in browser: the holder may not claim it, and the chat would sit (#1960, as
     // inputs do since #1516).
@@ -12653,7 +12713,8 @@ async function openFreshChatInBrowser(command: Command): Promise<void> {
     await openInBrowser(
       command.spec.type === 'worker'
         ? commandUrl(command.id, command.spec.model, command.spec.reasoningEffort)
-        : commandUrl(command.id, null, null, commandProject(command), commandHomeConversation(command.spec))
+        : commandUrl(command.id, null, null, commandProject(command), commandHomeConversation(command.spec)),
+      ...(workspaceWorkerWindow() && workerCommand(command.spec) ? [true] as const : [])
     );
   } catch (err) {
     // One command is one browser-open attempt. A rejected opener can never produce an ACK,

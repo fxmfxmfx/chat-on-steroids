@@ -79,6 +79,12 @@ describe('Firefox companion packaging groundwork', () => {
 
     const manifest = JSON.parse(await fs.readFile(path.join(target, 'manifest.json'), 'utf8'));
     expect(manifest.background).toEqual({ scripts: ['background.js'], type: 'module' });
+    expect(manifest.content_scripts).toContainEqual(expect.objectContaining({
+      matches: expect.arrayContaining(['https://chatgpt.com/*']),
+      js: ['opening-marker.js'], run_at: 'document_start'
+    }));
+    expect(await fs.readFile(path.join(target, 'opening-marker.js'), 'utf8'))
+      .toBe(await fs.readFile(path.join(extensionRoot, 'opening-marker.js'), 'utf8'));
     for (const relative of [
       'background.js', 'chatgpt-dom.js', 'content.js', 'fiber.js', 'usage.js', 'overlay.css',
       'popup.html', 'popup.css', 'popup.js', 'icons/icon16.png', 'icons/icon128.png', 'LICENSE'

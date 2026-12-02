@@ -1276,5 +1276,15 @@
   },
   "content_revival_draft_appeared": {
     "message": "Während der Weckruf des Workers vorbereitet wurde, wurde etwas in den Chat geschrieben, daher hat der Weckruf es nicht ersetzt."
-  }
+  },
+  "content_workspace": { "message": "Arbeitsbereich" },
+  "content_workspace_close": { "message": "Arbeitsbereich schließen" },
+  "content_workspace_mode": { "message": "Send text prompts through CoS" },
+  "content_workspace_details": { "message": "Queue, workflows and subagents" },
+  "content_workspace_submitting": { "message": "Adding to queue…" },
+  "content_workspace_queued": { "message": "Queued" },
+  "content_workspace_sent": { "message": "Sent" },
+  "content_workspace_error": { "message": "Workspace: $1" },
+  "content_workspace_unconfirmed": { "message": "Queue unconfirmed. Press Send to check again." },
+  "content_workspace_busy": { "message": "CoS is busy. Your draft is still here." }
 }

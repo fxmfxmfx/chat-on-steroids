@@ -59,6 +59,8 @@ const {
   onSwarmPersistNow,
   pendingCount,
   pendingWorkerSpawns,
+  pendingPrimeCompletionWakes,
+  markPrimeCompletionWakesQueued,
   pauseSwarmForDisable,
   WORKER_SILENCE_MS,
   PAGE_GENERATING_FRESH_MS,
@@ -5661,6 +5663,34 @@ it('archives accepted renamed assignments before broker expiry and restores save
 
 /** A worker that reported its task done, for archiving its chat right away (#1701). */
 describe('finished worker chats', () => {
+  it('only wakes the owning prime for committed, unoffered completion reports when opted in', async () => {
+    const previous = getConfig();
+    await saveConfig({ ...previous, multiAgent: { ...previous.multiAgent, enabled: true, wakePrimeOnWorkerFinish: true } });
+    try {
+      startSwarm(2);
+      const one = startWorker('worker-1');
+      const two = startWorker('worker-2');
+      const prime = PRIME_CHAT;
+      const rolledBack = stageFinishAgent(one.caller, 'discarded');
+      rolledBack.rollback();
+      expect(pendingPrimeCompletionWakes(prime)).toEqual([]);
+      finishAgent(one.caller, 'done');
+      const ids = pendingPrimeCompletionWakes(prime);
+      expect(ids).toHaveLength(1);
+      expect(pendingPrimeCompletionWakes('c-worker-1')).toEqual([]);
+      expect(pendingPrimeCompletionWakes('foreign-prime')).toEqual([]);
+      await markPrimeCompletionWakesQueued('foreign-prime', ids);
+      expect(pendingPrimeCompletionWakes(prime)).toEqual(ids);
+      await markPrimeCompletionWakesQueued(prime, ids);
+      expect(pendingPrimeCompletionWakes(prime)).toEqual([]);
+      expect(pendingPrimeCompletionWakes(prime, true)).toEqual(ids);
+      finishAgent(two.caller, 'second done');
+      expect(pendingPrimeCompletionWakes(prime)).toHaveLength(1);
+      expect(pendingPrimeCompletionWakes(prime, true)).toHaveLength(2);
+      offerMessages(PRIME_ID);
+      expect(pendingPrimeCompletionWakes(prime, true)).toEqual([]);
+    } finally { await saveConfig(previous); }
+  });
   it('names a worker chat once when its worker finishes, and not for a repeated finish or the prime', () => {
     const finished: string[] = [];
     onWorkerFinished((id) => finished.push(id));

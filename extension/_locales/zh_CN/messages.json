@@ -1225,5 +1225,15 @@
   },
   "content_revival_draft_appeared": {
     "message": "准备唤醒工作者时，对话中输入了内容，因此唤醒没有替换它。"
-  }
+  },
+  "content_workspace": { "message": "工作区" },
+  "content_workspace_close": { "message": "关闭工作区" },
+  "content_workspace_mode": { "message": "Send text prompts through CoS" },
+  "content_workspace_details": { "message": "Queue, workflows and subagents" },
+  "content_workspace_submitting": { "message": "Adding to queue…" },
+  "content_workspace_queued": { "message": "Queued" },
+  "content_workspace_sent": { "message": "Sent" },
+  "content_workspace_error": { "message": "Workspace: $1" },
+  "content_workspace_unconfirmed": { "message": "Queue unconfirmed. Press Send to check again." },
+  "content_workspace_busy": { "message": "CoS is busy. Your draft is still here." }
 }

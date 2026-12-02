@@ -16,6 +16,7 @@ interface DomApi {
   temporaryChatReady(): boolean;
   confirmTemporaryChatIntroduction(): void;
   errors(): Array<{ text: string; recoverable: boolean; blocking?: boolean }>;
+  accountChangedNotice(): boolean;
   captureComposerDraft(text: string, current?: () => boolean): { current(): boolean; clear(): Promise<boolean>; withdraw(): boolean; dispose(): void; attachments(nodes: Element[]): void };
   visibleModelSelection(): { model: string; reasoningEffort?: string } | null;
   hasComposerAttachments(): boolean;
@@ -2019,6 +2020,20 @@ describe('transport-card scan cost', () => {
     expect(api.errors()).toEqual([
       expect.objectContaining({ text: 'A network error occurred. Retry', recoverable: true })
     ]);
+  });
+
+  it('recognises the native account-change rejection without making it an automatic retry', () => {
+    const card = document.createElement('div');
+    card.innerHTML = '<p>Your account changed. Send your message again </p><button>Retry</button>';
+    const retry = vi.fn(); card.querySelector('button')!.addEventListener('click', retry);
+    document.body.append(card);
+    expect(api.accountChangedNotice()).toBe(true);
+    expect(api.errors()).toEqual([]);
+    expect(retry).not.toHaveBeenCalled();
+    card.setAttribute('data-message-author-role', 'assistant');
+    expect(api.accountChangedNotice()).toBe(false);
+    card.removeAttribute('data-message-author-role'); card.hidden = true;
+    expect(api.accountChangedNotice()).toBe(false);
   });
 
   it('classifies Stream cache expired with a localized Retry control as recoverable', () => {

@@ -3004,6 +3004,20 @@ describe('active agent tab discard protection', () => {
     expect(worker.tabsUpdate).not.toHaveBeenCalledWith(99, { autoDiscardable: true });
     expect(session.data.discardProtectedTabs).toEqual({ '99': true });
   });
+
+  it('does not open a missing prime tab for an existing-only completion notice', async () => {
+    const id = 'ffffffff-1111-4222-8333-444444444444';
+    const conversationId = 'aaaaaaaa-bbbb-4ccc-8ddd-000000000071';
+    const worker = loadWorker({ local: new FakeStorageArea(paired), session: new FakeStorageArea(),
+      fetch: vi.fn(async (input: string) => {
+        const url = new URL(input);
+        if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (url.pathname === '/status') return response(200, { ok: true, repairs: [], inputs: [{ id, conversationId, existingOnly: true }], inputOpeningIds: [id] });
+        return response(404, {});
+      }) });
+    await worker.fireAlarm();
+    expect(worker.tabsCreate).not.toHaveBeenCalled();
+  });
 });
 
 describe('app-owned retained tab pool', () => {
@@ -5892,6 +5906,41 @@ describe('extension observation journal', () => {
 
     expect(recovered).toMatchObject({ ok: true });
     expect(calls).toContain('/activity');
+  });
+
+  it('lets a fresh command retry a speculative terminal lease without admitting a retired document', async () => {
+    const local = new FakeStorageArea({ port: 8765, token: 'paired-token' });
+    const session = new FakeStorageArea();
+    const id = 'cmd-worker-registration', documentId = 'document-32-0';
+    const url = `https://chatgpt.com/?clf=${id}#clf=${id}`;
+    let loading = false;
+    const claims: string[] = [];
+    const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
+      const route = new URL(input).pathname;
+      if (route === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (route === '/commands/redeem') {
+        claims.push(JSON.parse(String(init.body)).id);
+        return response(200, { command: { id, type: 'worker' } });
+      }
+      return response(200, {});
+    });
+    const worker = loadWorker({ local, session, fetch,
+      tabsGet: vi.fn(async tabId => ({ id: tabId, url, status: loading ? 'loading' : 'complete' })) });
+    const redeem = { type: 'redeem', id, client: 'worker-document' };
+    expect(await worker.registerTab(32, documentId)).toMatchObject({ ok: true });
+    loading = true;
+    await worker.startTabNavigation(32, url);
+    expect(await worker.registerTab(32, documentId)).toMatchObject({ ok: false, error: 'tab_closed', retryable: true });
+    expect(await worker.send(redeem, 32, documentId)).toMatchObject({ ok: false, error: 'tab_closed', retryable: true });
+    expect(claims).toEqual([]);
+    loading = false;
+    expect(await worker.registerTab(32, documentId)).toMatchObject({ ok: true });
+    expect(await worker.send(redeem, 32, documentId)).toMatchObject({ ok: true, command: { id } });
+    expect(await worker.registerTab(32, 'document-32-1')).toMatchObject({ ok: true });
+    const stale = await worker.send(redeem, 32, documentId);
+    expect(stale).toMatchObject({ ok: false, error: 'stale_document' });
+    expect(stale.retryable).not.toBe(true);
+    expect(claims).toEqual([id]);
   });
 
   it('blocks the dying reload document without closing the same conversation', async () => {

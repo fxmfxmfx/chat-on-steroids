@@ -1361,6 +1361,14 @@
 
                   <label class="setting">
                     <span class="setting-text">
+                      <b>Wake prime on worker completion</b>
+                      <em>When a worker reports, ask its idle, open prime chat to collect new results. Never interrupt a running answer or resend an uncertain message.</em>
+                    </span>
+                    <input id="wakePrimeOnWorkerFinish" type="checkbox" />
+                  </label>
+
+                  <label class="setting">
+                    <span class="setting-text">
                       <b>Isolate new workers in Git worktrees</b>
                       <em>When a worker is started for a Git project, give it a separate approved workspace and branch. Requires an approved parent folder. Existing workers are unaffected; integration into your branch requires review.</em>
                     </span>

@@ -1,0 +1,49 @@
+:root {
+  color-scheme: light dark;
+  font: 15px/1.45 system-ui, sans-serif;
+  color: CanvasText;
+  background: Canvas;
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+main { display: grid; gap: 1rem; padding: 1rem; }
+section, form, #stages { display: grid; gap: .55rem; min-width: 0; }
+[hidden], #stages:empty, #status:empty { display: none; }
+header, .actions, li { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; }
+header, li { justify-content: space-between; }
+h2 { font-size: 1rem; margin: 0; }
+h1 { font-size: 1.25rem; margin: 0; }
+textarea, button, input { font: inherit; color: inherit; }
+textarea {
+  display: block;
+  width: 100%;
+  resize: vertical;
+  padding: .6rem;
+  background: Field;
+  border: 1px solid GrayText;
+  border-radius: .45rem;
+}
+button {
+  background: ButtonFace;
+  border: 1px solid GrayText;
+  border-radius: .45rem;
+  min-height: 2.25rem;
+  padding: .3rem .65rem;
+}
+button:disabled { opacity: .6; }
+:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+ul { padding: 0; margin: 0; list-style: none; }
+li { padding: .5rem 0; border-top: 1px solid GrayText; }
+li span { flex: 1 1 15rem; overflow-wrap: anywhere; }
+li small { display: block; margin-top: .25rem; }
+#status { margin: 0; }
+.folder-entry input {
+  flex: 1 1 14rem;
+  min-width: 0;
+  min-height: 2.25rem;
+  padding: .3rem .6rem;
+  background: Field;
+  border: 1px solid GrayText;
+  border-radius: .45rem;
+}
+#empty { margin: 0; }

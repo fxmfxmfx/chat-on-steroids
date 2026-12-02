@@ -1225,5 +1225,15 @@
   },
   "content_revival_draft_appeared": {
     "message": "작업자 깨우기를 준비하는 동안 채팅에 무언가가 입력되어, 깨우기가 그것을 바꾸지 않았습니다."
-  }
+  },
+  "content_workspace": { "message": "작업 공간" },
+  "content_workspace_close": { "message": "작업 공간 닫기" },
+  "content_workspace_mode": { "message": "Send text prompts through CoS" },
+  "content_workspace_details": { "message": "Queue, workflows and subagents" },
+  "content_workspace_submitting": { "message": "Adding to queue…" },
+  "content_workspace_queued": { "message": "Queued" },
+  "content_workspace_sent": { "message": "Sent" },
+  "content_workspace_error": { "message": "Workspace: $1" },
+  "content_workspace_unconfirmed": { "message": "Queue unconfirmed. Press Send to check again." },
+  "content_workspace_busy": { "message": "CoS is busy. Your draft is still here." }
 }

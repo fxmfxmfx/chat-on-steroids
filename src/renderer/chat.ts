@@ -8666,6 +8666,7 @@ export function chatSettingsPatch(current: Config): {
       strictChatAllowlist: $<HTMLInputElement>('strictChatAllowlist').checked,
       recoverAgentTabs: $<HTMLInputElement>('recoverAgentTabs').checked,
       waitForSubAgents: $<HTMLInputElement>('waitForSubAgents').checked,
+      wakePrimeOnWorkerFinish: $<HTMLInputElement>('wakePrimeOnWorkerFinish').checked,
       autoWorktrees: $<HTMLInputElement>('autoWorktrees').checked,
       endSleepingWorkerProcesses: $<HTMLInputElement>('endSleepingWorkerProcesses').checked,
       archiveWorkerChats: $<HTMLInputElement>('archiveWorkerChats').checked
@@ -9117,6 +9118,7 @@ const CHAT_INPUTS = [
   'strictChatAllowlist',
   'recoverAgentTabs',
   'waitForSubAgents',
+  'wakePrimeOnWorkerFinish',
   'autoWorktrees',
   'endSleepingWorkerProcesses',
   'archiveWorkerChats',
@@ -9262,6 +9264,11 @@ export function chatApply(state: AppState, previous?: Config): void {
     $<HTMLInputElement>('waitForSubAgents'),
     config.multiAgent.waitForSubAgents === true,
     previous?.multiAgent.waitForSubAgents
+  );
+  applyChatChecked(
+    $<HTMLInputElement>('wakePrimeOnWorkerFinish'),
+    config.multiAgent.wakePrimeOnWorkerFinish === true,
+    previous?.multiAgent.wakePrimeOnWorkerFinish
   );
   applyChatChecked(
     $<HTMLInputElement>('autoWorktrees'),

@@ -4,12 +4,13 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import * as agents from '../src/main/agents.js';
 import { flushDurable, initDurableStore, readDurable, resetDurableForTests, writeDurableNow } from '../src/main/durable.js';
 import {
   fileSilenceInput, deferSilenceInput, revokeSilenceInputs, pendingQueuedPickups, inputBeforeGoal, inputArgs, acknowledgeBrowserInput, cancelInput, claimBrowserInput, completeBrowserDecision, deliveryProof, enqueueInput, queuedInputOfferBlocker,
   failBrowserInput, listInputs, offerToolInput as offerToolInputBatch, acknowledgeToolInput, pendingBrowserInputs, requestBrowserDecision, resetInputForTests, configureInputDelivery,
   authorizeBrowserHelperRetry, pausedBrowserHelpers, hasEligibleToolInput, editQueuedInput, reorderQueuedInputs, setInputAutomation, authorizeBrowserInput, sessionInputPolicy, retryUnclaimedInput,
-  noteInputStartupError, fileRotationInput, failBranchInput, BRANCH_ERRORS, holdInputForSendCheck, ownUnsentTexts, noteInputHeld, withdrawOwnContinuesAfterStop, fileRotationContinueAfterStop
+  noteInputStartupError, fileRotationInput, failBranchInput, BRANCH_ERRORS, holdInputForSendCheck, ownUnsentTexts, noteInputHeld, withdrawOwnContinuesAfterStop, fileRotationContinueAfterStop, fileWorkerReportInput
 } from '../src/main/session/input.js';
 import type { InputArgs, InputEntry } from '../src/main/session/input.js';
 import { editReplacement } from '../src/main/session/edits.js';
@@ -92,6 +93,33 @@ afterEach(async () => {
   resetInputForTests();
   resetDurableForTests();
   await fs.rm(directory, { recursive: true, force: true });
+});
+
+describe('prime completion notices', () => {
+  it('coalesces reports, keeps the notice browser-only and cancels once reports are offered', async () => {
+    const ids = [randomUUID(), randomUUID()];
+    const pending = vi.spyOn(agents, 'pendingPrimeCompletionWakes').mockImplementation(chat => chat === binding.conversationId ? ids : []);
+    expect(await fileWorkerReportInput(sessionId, binding.conversationId, ids)).toEqual(ids);
+    expect(await fileWorkerReportInput(sessionId, binding.conversationId, ids)).toEqual(ids);
+    expect((await listInputs()).filter(row => row.purpose === 'worker-report')).toHaveLength(1);
+    expect(await pendingBrowserInputs()).toEqual([expect.objectContaining({ id: ids[0], existingOnly: true })]);
+    expect(await hasEligibleToolInput(sessionId)).toBe(false);
+    pending.mockReturnValue([]);
+    expect(await pendingBrowserInputs()).toEqual([]);
+    expect((await listInputs()).find(row => row.id === ids[0])?.state).toBe('cancelled');
+  });
+
+  it('does not queue a completion notice into an active, foreign or blocked chat', async () => {
+    const ids = [randomUUID()];
+    vi.spyOn(agents, 'pendingPrimeCompletionWakes').mockReturnValue(ids);
+    binding.activeTurnId = 'running-turn';
+    expect(await fileWorkerReportInput(sessionId, binding.conversationId, ids)).toEqual([]);
+    binding.activeTurnId = null;
+    expect(await fileWorkerReportInput(sessionId, 'foreign-chat', ids)).toEqual([]);
+    binding.blocked = true;
+    expect(await fileWorkerReportInput(sessionId, binding.conversationId, ids)).toEqual([]);
+    expect(await listInputs()).toEqual([]);
+  });
 });
 
 describe('durable user input ownership', () => {

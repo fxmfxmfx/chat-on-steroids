@@ -268,6 +268,12 @@ async function harness(
   reply.set('forget_revival', () => ({ ok: true }));
   for (const [type, answer] of Object.entries(replies)) reply.set(type, answer);
   before(window.document, dom);
+  // Fresh worker delivery requires positive session observations. Other fetches
+  // remain unavailable unless a particular fixture supplies them explicitly.
+  if (typeof window.fetch !== 'function') window.fetch = (async (url: string) => {
+    if (url !== '/api/auth/session') throw new Error('Unmocked fixture request');
+    return { ok: true, json: async () => ({ user: {} }) } as Response;
+  }) as typeof window.fetch;
 
   window.chrome = {
     runtime: {
@@ -17780,6 +17786,39 @@ describe('the fresh chat the app opened', () => {
     expect(live.sent.filter(message => message.type === 'ack')).toHaveLength(0);
   });
 
+  it('retries the fresh worker claim after a speculative document tombstone', async () => {
+    const id = 'cmd-worker-register-retry', text = 'Start after document registration settles.';
+    let registrations = 0, sends = 0;
+    live = await harness(`https://chatgpt.com/?clf=${id}#clf=${id}`, {
+      register_document: () => ++registrations === 1
+        ? { ok: false, error: 'tab_closed', retryable: true }
+        : { ok: true },
+      redeem: () => ({ ok: true, command: { id, type: 'worker', text, agent: 'worker-1' } }),
+      ack: () => ({ ok: true })
+    }, (document, dom) => {
+      document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
+        sends++;
+        expect(composerText(document)).toBe(text);
+        dom.reconfigure({ url: 'https://chatgpt.com/c/abababab-cdcd-efef-1212-343434343434' });
+        userTurn(document, 'accepted-worker', text, { sent: false });
+      });
+    });
+    await settle(400);
+    expect(registrations).toBeGreaterThanOrEqual(2);
+    expect(live.sent.filter(message => message.type === 'redeem')).toEqual([expect.objectContaining({ id })]);
+    expect(sends).toBe(1);
+    expect(live.sent.find(message => message.type === 'ack')).toMatchObject({ id, status: 'sent' });
+  });
+
+  it('does not retry a retired document or claim its worker command', async () => {
+    live = await harness('https://chatgpt.com/?clf=cmd-worker-retired#clf=cmd-worker-retired', {
+      register_document: () => ({ ok: false, error: 'stale_document' })
+    });
+    await settle(400);
+    expect(live.sent.filter(message => message.type === 'redeem' || message.type === 'ack')).toHaveLength(0);
+    expect(composerText(live.window.document)).toBe('');
+  });
+
   it('retries a lost pre-destination redeem response and sends that command exactly once', async () => {
     let redeemCalls = 0, sends = 0;
     live = await harness(
@@ -17922,6 +17961,103 @@ describe('the fresh chat the app opened', () => {
         conversationId: '77777777-6666-5555-4444-333333333333'
       })
     ]);
+  });
+
+  it('redeems a fresh worker when the page cleans its opening marker before the recorder loads', async () => {
+    const source = await fs.readFile(path.join(process.cwd(), 'extension', 'opening-marker.js'), 'utf8');
+    const id = 'a1b2c3d4e5f61234', text = 'Worker prompt survives URL cleanup';
+    let sends = 0;
+    live = await harness(`https://chatgpt.com/?clf=${id}#clf=${id}`, {
+      redeem: () => ({ ok: true, command: { id, type: 'worker', text, agent: 'worker-1' } }),
+      ack: () => ({ ok: true })
+    }, (document, dom) => {
+      dom.window.eval(source);
+      dom.reconfigure({ url: 'https://chatgpt.com/' });
+      document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
+        sends++;
+        expect(composerText(document)).toBe(text);
+        dom.reconfigure({ url: 'https://chatgpt.com/c/abababab-cdcd-efef-1212-343434343434' });
+        userTurn(document, 'accepted-worker', text, { sent: false });
+      });
+    });
+    await settle(400);
+    expect(live.sent.filter(message => message.type === 'redeem')).toEqual([expect.objectContaining({ id })]);
+    expect(sends).toBe(1);
+    expect(live.sent.find(message => message.type === 'ack')).toMatchObject({ id, status: 'sent' });
+  });
+
+  it('waits for two positive session observations before dispatching a fresh worker', async () => {
+    const id = 'cmd-worker-auth-settle', text = 'Worker auth readiness';
+    let probes = 0, sends = 0;
+    live = await harness(`https://chatgpt.com/?clf=${id}`, {
+      redeem: () => ({ ok: true, command: { id, type: 'worker', text, agent: 'worker-1' } }),
+      ack: () => ({ ok: true })
+    }, (document, dom) => {
+      dom.window.fetch = vi.fn(async () => ({ ok: true, json: async () => ++probes === 1 ? {} : { user: {} } })) as unknown as typeof dom.window.fetch;
+      document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
+        sends++;
+        expect(probes).toBe(3);
+        dom.reconfigure({ url: 'https://chatgpt.com/c/abababab-cdcd-efef-1212-343434343434' });
+        userTurn(document, 'accepted-worker', text, { sent: false });
+      });
+    });
+    await settle(400);
+    expect(sends).toBe(1);
+    expect(live.sent.find(message => message.type === 'ack')).toMatchObject({ id, status: 'sent' });
+  });
+
+  it('does not send a worker brief when the account session remains unconfirmed', async () => {
+    const id = 'cmd-worker-auth-unknown', send = vi.fn();
+    live = await harness(`https://chatgpt.com/?clf=${id}`, {
+      redeem: () => ({ ok: true, command: { id, type: 'worker', text: 'Private brief', agent: 'worker-1' } }),
+      ack: () => ({ ok: true })
+    }, (document, dom) => {
+      dom.window.fetch = vi.fn(async () => ({ ok: false })) as unknown as typeof dom.window.fetch;
+      document.querySelector('[data-testid="send-button"]')!.addEventListener('click', send);
+    });
+    await settle(400);
+    expect(send).not.toHaveBeenCalled();
+    expect(composerText(live.document)).toBe('');
+    expect(live.sent.find(message => message.type === 'ack')).toMatchObject({ id, status: 'failed', error: expect.stringContaining('account session') });
+  });
+
+  it('reports the account rejection of an optimistic local worker chat without replaying Send or Retry', async () => {
+    const id = 'cmd-worker-account-changed', text = 'Worker task rejected by account';
+    let sends = 0;
+    const retry = vi.fn();
+    live = await harness(`https://chatgpt.com/?clf=${id}`, {
+      redeem: () => ({ ok: true, command: { id, type: 'worker', text, agent: 'worker-1' } }),
+      ack: () => ({ ok: true })
+    }, (document, dom) => {
+      document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
+        sends++;
+        dom.reconfigure({ url: 'https://chatgpt.com/c/local-chatgpt%3A7e6c97ba-64cb-434e-9b49-c45755777c73' });
+        userTurn(document, 'optimistic-worker', text, { sent: false });
+        const card = document.createElement('div');
+        card.textContent = 'Your account changed. Send your message again ';
+        const button = document.createElement('button'); button.textContent = 'Retry'; button.addEventListener('click', retry);
+        card.append(button); document.body.append(card);
+      });
+    });
+    await settle(400);
+    expect(sends).toBe(1);
+    expect(retry).not.toHaveBeenCalled();
+    expect(live.sent.filter(message => message.type === 'ack')).toEqual([
+      expect.objectContaining({ id, status: 'failed', error: expect.stringContaining('Your account changed') })
+    ]);
+  });
+
+  it.each(['conflict', 'retarget'])('does not redeem a conflicting fresh opening marker: %s', async mode => {
+    const source = await fs.readFile(path.join(process.cwd(), 'extension', 'opening-marker.js'), 'utf8');
+    const original = 'a1b2c3d4e5f61234', other = 'b1b2c3d4e5f61234';
+    live = await harness(`https://chatgpt.com/?clf=${original}#clf=${original}`, {}, (_document, dom) => {
+      dom.window.eval(source);
+      dom.reconfigure({ url: mode === 'conflict'
+        ? `https://chatgpt.com/?clf=${original}#clf=${other}`
+        : `https://chatgpt.com/?clf=${other}#clf=${other}` });
+    });
+    await settle(400);
+    expect(live.sent.filter(message => message.type === 'redeem')).toHaveLength(0);
   });
 
   it('abandons a redeemed bootstrap if SPA navigation retargets the tab before insertion', async () => {

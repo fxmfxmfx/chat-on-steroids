@@ -1179,6 +1179,10 @@ export interface AgentMessage {
   offeredViaRevival: boolean;
   /** Set once the recipient has demonstrably received it. */
   ackedAt: number | null;
+  /** Broker-generated identity for an opted-in completion wake, never parsed from worker prose. */
+  completionWakeId?: string;
+  /** A durable outbox row already covers this wake; the ordinary report is still unacknowledged. */
+  completionWakeQueued?: boolean;
 }
 
 export interface SwarmState {

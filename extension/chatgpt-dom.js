@@ -397,7 +397,7 @@ var CLF_DOM = (() => {
    * semantic control and climb only to the nearest whole recognised notice; never search
    * arbitrary page prose for error wording.
    */
-  function retryFailure(button) {
+  function retryFailure(button, classify = transportFailure) {
     return safe(() => {
       // Exclude navigation/composer controls before rendered-text reads on each recorder tick.
       // An exact English Retry keeps its earlier reach: its card was never tied to one region.
@@ -420,15 +420,28 @@ var CLF_DOM = (() => {
         if (value.length >= 500) return null;
         if (!displayed(node)) continue;
         if (english) {
-          if (transportFailure(value)) return { text: value, node };
+          if (classify(value)) return { text: value, node };
           continue;
         }
         if (!value.endsWith(label) || [...node.querySelectorAll('button')].filter(displayed).length !== 1) continue;
         const notice = value.slice(0, -label.length).trim();
-        if (notice && transportFailure(notice)) return { text: notice, node };
+        if (notice && classify(notice)) return { text: notice, node };
       }
       return null;
     }, null);
+  }
+
+  /** An explicit account rejection is not a recoverable stream failure. Never click Retry. */
+  function accountChangedNotice() {
+    return safe(() => {
+      const matches = value => /^Your account changed\. Send your message again\.?\s*(?:Retry)?$/i.test(value);
+      const excluded = `${OWN_SURFACES}, .markdown, [data-message-author-role], [hidden], [inert], [aria-hidden="true"]`;
+      for (const node of document.querySelectorAll('[role="alert"]')) {
+        if (!node.closest(excluded) && displayed(node) && matches((node.innerText || node.textContent || '').replace(/\s+/g, ' ').trim())) return true;
+      }
+      return [...document.querySelectorAll('button')].some(button =>
+        !button.closest(excluded) && retryFailure(button, matches) !== null);
+    }, false);
   }
 
   /**
@@ -4623,6 +4636,7 @@ var CLF_DOM = (() => {
     thoughtActivityRows,
     toolLabel,
     errors,
+    accountChangedNotice,
     dismissAnnouncements,
     accessNoticeSince,
     composer,

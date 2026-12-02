@@ -8,6 +8,7 @@
  */
 
 import { readFileSync } from 'node:fs';
+import { mkdir, realpath, symlink } from 'node:fs/promises';
 import http from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -447,6 +448,108 @@ beforeEach(async () => {
   await flushDurable();
   await setSecret('bridgeToken', '');
   token = null;
+});
+
+describe('browser workspace', () => {
+  it('manages canonical folder permissions through the private bridge without a chat', async () => {
+    await pair();
+    const previous = process.env.COS_BROWSER_WORKSPACE;
+    process.env.COS_BROWSER_WORKSPACE = '1';
+    try {
+      const { initBrowserWorkspace } = await import('../src/main/browser-workspace.js');
+      const { resolvePath } = await import('../src/main/sandbox.js');
+      await initBrowserWorkspace(dir);
+      const key = readFileSync(dir + '/browser-workspace.key', 'utf8').trim();
+      const call = (action: string, fields: Record<string, unknown> = {}, options: { origin?: string; auth?: null } = {}) =>
+        request('POST', '/workspace-permissions', { ...options, body: { key, action, ...fields } });
+      expect((await call('list', {}, { auth: null })).status).toBe(401);
+      expect((await call('list', {}, { origin: 'https://chatgpt.com' })).status).toBe(403);
+      expect((await call('list', { key: 'a'.repeat(43) })).status).toBe(403);
+      expect((await call('list')).body).toEqual({ roots: [] });
+
+      const project = dir + '/permissions-project';
+      const alias = dir + '/permissions-link';
+      await mkdir(project);
+      await symlink(project, alias, 'junction');
+      const canonical = await realpath(project);
+      const root = { name: 'permissions-project', path: canonical };
+      await expect(resolvePath(getConfig().roots, project)).rejects.toThrow();
+      expect((await call('approve', { path: alias })).body).toEqual({ roots: [root] });
+      await expect(resolvePath(getConfig().roots, '/permissions-project')).resolves.toMatchObject({ real: canonical });
+      expect((await call('approve', { path: project })).status).toBe(409);
+      expect((await call('revoke', { ...root, path: alias })).status).toBe(409);
+      expect((await call('list')).body).toEqual({ roots: [root] });
+      expect((await call('revoke', root)).body).toEqual({ roots: [] });
+      await expect(resolvePath(getConfig().roots, project)).rejects.toThrow();
+    } finally {
+      if (previous === undefined) delete process.env.COS_BROWSER_WORKSPACE;
+      else process.env.COS_BROWSER_WORKSPACE = previous;
+    }
+  });
+
+  it('requires its own grant and lists, admits and cancels only this conversation’s inputs', async () => {
+    await pair();
+    const conversationId = randomUUID(), otherConversation = randomUUID();
+    await createSession({ title: 'Workspace fixture', conversationId });
+    await createSession({ title: 'Second workspace fixture', conversationId: otherConversation });
+    const envelope = { conversationId, key: 'a'.repeat(43) };
+    const call = (action: string, fields: Record<string, unknown> = {}) =>
+      request('POST', '/workspace', { body: { ...envelope, action, ...fields } });
+    expect((await call('state')).status).toBe(404);
+
+    const previous = process.env.COS_BROWSER_WORKSPACE;
+    process.env.COS_BROWSER_WORKSPACE = '1';
+    try {
+      const { initBrowserWorkspace } = await import('../src/main/browser-workspace.js');
+      await initBrowserWorkspace(dir);
+      expect((await call('state')).status).toBe(403);
+      envelope.key = readFileSync(dir + '/browser-workspace.key', 'utf8').trim();
+      expect((await call('state')).body.queue).toEqual([]);
+
+      const payload = { id: randomUUID(), dueAt: Date.now(), mode: 'after-turn', text: 'Queue exactly once' };
+      const saved = await call('queue', payload);
+      expect(saved.status).toBe(200);
+      expect((await call('queue', payload)).body).toEqual(saved.body);
+      const { listInputs, pendingBrowserInputs } = await import('../src/main/session/input.js');
+      expect((await listInputs()).find(input => input.id === payload.id)).toMatchObject({
+        mode: 'auto', requestedMode: 'after-turn', transportIntent: 'browser'
+      });
+      expect(await pendingBrowserInputs()).toContainEqual({ id: payload.id, conversationId });
+      expect((await call('state')).body.queue).toEqual([expect.objectContaining({ id: payload.id, text: payload.text })]);
+      expect((await call('state', { conversationId: otherConversation })).body.queue).toEqual([]);
+      expect((await call('cancel', { id: payload.id, conversationId: otherConversation })).status).toBe(409);
+      expect((await call('cancel', { id: payload.id })).status).toBe(200);
+      expect((await call('state')).body.queue).toEqual([]);
+    } finally {
+      if (previous === undefined) delete process.env.COS_BROWSER_WORKSPACE;
+      else process.env.COS_BROWSER_WORKSPACE = previous;
+    }
+  });
+
+  it('opens a worker in a separate Firefox window and refuses to redeem its marker in Chromium', async () => {
+    await pair();
+    const previous = process.env.COS_BROWSER_WORKSPACE;
+    process.env.COS_BROWSER_WORKSPACE = '1';
+    try {
+      const { initBrowserWorkspace } = await import('../src/main/browser-workspace.js');
+      await initBrowserWorkspace(dir);
+      await saveConfig({ ...suiteConfig, ui: { ...suiteConfig.ui, chatBrowser: 'firefox' } });
+      const opener = vi.fn(async (url: string, _separateWindow?: boolean) => { opened.push(url); });
+      setBrowserOpener(opener);
+      spawn({ workers: [{ task: 'Worker window fixture' }], caller: { conversationId: PRIME_CHAT } });
+      await waitForOpened(1);
+      expect(opener.mock.calls[0]?.[1]).toBe(true);
+      const id = new URL(opened[0]!).searchParams.get('clf');
+      const body = { id, client: 'worker-document' };
+      expect((await request('POST', '/commands/redeem', { body, host: 'browser' })).body)
+        .toEqual({ error: 'wrong_worker_browser' });
+      expect((await request('POST', '/commands/redeem', { body, host: 'browser', engine: 'gecko' })).status).toBe(200);
+      expect((await request('POST', '/commands/ack', { body: { ...body, status: 'failed' }, host: 'browser' })).status).toBe(409);
+    } finally {
+      if (previous === undefined) delete process.env.COS_BROWSER_WORKSPACE;
+      else process.env.COS_BROWSER_WORKSPACE = previous;
+    }
+  });
 });
 
 describe('lost first-message opening', () => {
@@ -17028,6 +17131,34 @@ describe('the goal loop over the bridge', () => {
     });
     await setSecret('openRouterApiKey', 'sk-or-bridge');
     resetGoalStateForTests();
+  });
+
+  it('offers one completion notice only to a capable browser with the settled prime open', async () => {
+    await pair();
+    const chat = 'cafe0193-0000-4000-8000-000000000193';
+    const workerChat = 'cafe0194-0000-4000-8000-000000000194';
+    const previous = getConfig();
+    await saveConfig({ ...previous, goal: { ...previous.goal, enabled: false }, multiAgent: { ...previous.multiAgent, enabled: true, wakePrimeOnWorkerFinish: true } });
+    try {
+      await request('POST', '/events', { body: { conversationId: chat, events: [
+        { kind: 'user_message', time: Date.now(), text: 'delegate', messageId: 'm-completion' },
+        { kind: 'turn_start', time: Date.now(), turnId: 'g-completion' },
+        { kind: 'assistant_message', time: Date.now(), turnId: 'g-completion', messageId: 'a-completion', text: 'Delegated.', state: 'final', final: true },
+        { kind: 'turn_end', time: Date.now(), turnId: 'g-completion', outcome: 'completed' }
+      ] } });
+      spawn({ workers: [{ task: 'inspect' }], caller: { conversationId: chat } });
+      expect(bindConversation('worker-1', workerChat)).toBe(true);
+      finishAgent({ conversationId: workerChat }, 'finished inspection');
+      const offered = async (openConversations: string[], supportsCompletionWake: boolean) =>
+        ((await request('POST', '/status', { body: { openConversations, supportsCompletionWake } })).body.inputs ?? [])
+          .filter((row: any) => row.conversationId === chat && row.existingOnly);
+      expect(await offered([chat], false)).toEqual([]);
+      expect(await offered([], true)).toEqual([]);
+      const first = await offered([chat], true);
+      expect(first).toHaveLength(1);
+      expect(await offered([chat], true)).toEqual(first);
+      expect(await offered([], true)).toEqual([]);
+    } finally { await saveConfig(previous); }
   });
 
   /**

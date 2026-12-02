@@ -112,7 +112,8 @@ import { listOfferedWorkerWorktrees, disposeOfferedWorkerWorktree, WorkerWorktre
 import type { WorkerWorktreeCleanupOffer } from '../shared/session.js';
 import { unifiedExecManager } from './codex/manager.js';
 import { inFlightToolCalls } from './mcp/call-context.js';
-import { RESERVED_ROOT_NAMES, uniqueRootName, validateNewRoot, SandboxError, resolvePath } from './sandbox.js';
+import { RESERVED_ROOT_NAMES, SandboxError, resolvePath } from './sandbox.js';
+import { approveFolder, onApprovedFoldersChange, revokeFolder } from './approved-folders.js';
 import { addProject, addRemoteProject, createChatgptProjectFor, linkChatgptProject, unlinkChatgptProject, expireArmedProjectCreates, getSessionProject, listProjects, localProjectPath, moveChatWithGroup, onProjectLinkChange, projectWorkspace, relatedFolderViews, removeProject, retryProjectCreate, setProjectColor, setProjectSecretsShieldOff, setRelatedFolders } from './projects.js';
 import { createProjectEntry, listProjectDirectory, previewProjectFile, projectFileTarget, renameProjectEntry, revalidateProjectFileTarget, saveProjectTextFile, serverFileSnapshot } from './project-files.js';
 import { ProjectFileWatchSet } from './project-file-watcher.js';
@@ -183,7 +184,7 @@ import {
   resetSwarm,
   swarmState
 } from './agents.js';
-import { forgetWorkspaceRoot, renameWorkspaceRoot } from './workspace.js';
+import { renameWorkspaceRoot } from './workspace.js';
 import { hostPlatformInfo } from './platform.js';
 import {
   MAX_COMMAND_ALLOWLIST_RULES,
@@ -350,6 +351,7 @@ const settingsPatch = z.object({
     strictChatAllowlist: z.boolean().optional(),
     recoverAgentTabs: z.boolean(),
     waitForSubAgents: z.boolean().optional(),
+    wakePrimeOnWorkerFinish: z.boolean().optional(),
     autoWorktrees: z.boolean().optional(),
     endSleepingWorkerProcesses: z.boolean().optional(),
     archiveWorkerChats: z.boolean().optional()
@@ -633,6 +635,11 @@ function mergeSettings(current: Config, base: SettingsSnapshot, wanted: Settings
         current.multiAgent.waitForSubAgents,
         base.multiAgent.waitForSubAgents,
         wanted.multiAgent.waitForSubAgents
+      ),
+      wakePrimeOnWorkerFinish: pick(
+        current.multiAgent.wakePrimeOnWorkerFinish ?? false,
+        base.multiAgent.wakePrimeOnWorkerFinish ?? false,
+        wanted.multiAgent.wakePrimeOnWorkerFinish ?? false
       ),
       autoWorktrees: pick(
         current.multiAgent.autoWorktrees ?? false,
@@ -1254,14 +1261,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
 
   /** Approves one folder by path. The picker dialog and the drop zone both end here. */
   const approveRoot = async (folderPath: string): Promise<AppState> => {
-    let addedName = '';
-    await updateConfig(async (config) => {
-      const real = await validateNewRoot(folderPath, config.roots);
-      const name = uniqueRootName(real, config.roots);
-      addedName = name;
-      return { ...config, roots: [...config.roots, { name, path: real }] };
-    });
-    logInfo(`approved folder /${addedName}`);
+    await approveFolder(folderPath);
     return buildState();
   };
 
@@ -1618,16 +1618,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
 
   handle('roots:remove', async (payload) => {
     const { name } = z.object({ name: z.string().min(1).max(32) }).parse(payload);
-    await updateConfig((config) => {
-      if (!config.roots.some((root) => root.name === name)) throw new Error(`/${name} is not an approved folder`);
-      return {
-        ...config,
-        roots: config.roots.filter((r) => r.name !== name)
-      };
-    });
-    forgetWorkspaceRoot(name);
-    projectFileWatches.close();
-    logInfo(`removed folder /${name}`);
+    await revokeFolder(name);
     return buildState();
   });
 
@@ -2950,6 +2941,10 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     });
   };
   onStatusChange(pushState);
+  onApprovedFoldersChange(removed => {
+    if (removed) closeProjectWatches();
+    pushState();
+  });
   onChatsAtOnceChange(pushState);
   onRecordingStorageFullChange(pushState);
   onBridgeChange(pushState);

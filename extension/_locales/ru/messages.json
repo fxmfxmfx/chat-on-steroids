@@ -1378,5 +1378,15 @@
   },
   "content_revival_draft_appeared": {
     "message": "Пока готовилось пробуждение воркера, в чат что-то ввели, поэтому пробуждение не заменило этот текст."
-  }
+  },
+  "content_workspace": { "message": "Рабочая панель" },
+  "content_workspace_close": { "message": "Закрыть рабочую панель" },
+  "content_workspace_mode": { "message": "Отправлять текст через CoS" },
+  "content_workspace_details": { "message": "Очередь, планы и субагенты" },
+  "content_workspace_submitting": { "message": "Добавляю в очередь…" },
+  "content_workspace_queued": { "message": "В очереди" },
+  "content_workspace_sent": { "message": "Отправлено" },
+  "content_workspace_error": { "message": "Workspace: $1" },
+  "content_workspace_unconfirmed": { "message": "Очередь не подтвердила приём. Нажми «Отправить» ещё раз, чтобы проверить." },
+  "content_workspace_busy": { "message": "CoS занят. Черновик остался в поле ввода." }
 }

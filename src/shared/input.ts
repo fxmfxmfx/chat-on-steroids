@@ -20,7 +20,7 @@ type InputIntent = {
  * Admission and presentation must classify that same durable row identically. */
 export function manualInput(row: InputIntent): boolean {
   return (row.requestedMode ?? row.mode) === 'auto' && !row.finishOwner && row.purpose !== 'decision' && row.purpose !== 'rotation' &&
-    row.attachmentDelivery !== 'tool';
+    row.purpose !== 'worker-report' && row.attachmentDelivery !== 'tool';
 }
 export function queuedFollowup(row: InputIntent): boolean {
   return !row.opening && !manualInput(row) &&

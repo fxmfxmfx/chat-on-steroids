@@ -77,8 +77,17 @@
       ],
       "world": "MAIN",
       "run_at": "document_start"
+    },
+    {
+      "matches": ["https://chatgpt.com/*", "https://chat.openai.com/*"],
+      "js": ["opening-marker.js"],
+      "run_at": "document_start"
     }
   ],
+  "web_accessible_resources": [{
+    "resources": ["workspace.html"],
+    "matches": ["https://chatgpt.com/*", "https://chat.openai.com/*"]
+  }],
   "icons": {
     "16": "icons/icon16.png",
     "32": "icons/icon32.png",

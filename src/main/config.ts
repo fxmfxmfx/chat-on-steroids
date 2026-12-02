@@ -191,6 +191,7 @@ const DEFAULT_MULTI_AGENT: MultiAgentSettings = {
   // Off: waiting for a run's own workers before its next automatic step is a deliberate choice.
   // A chat that delegated nothing, and a chat with no run, never wait either way.
   waitForSubAgents: false,
+  wakePrimeOnWorkerFinish: false,
   // Off by default on both fresh and migrated installs: Git workspace creation is opt-in.
   autoWorktrees: false,
   // Off: ending an OS process is a real side effect even though the worker identity survives.
@@ -546,6 +547,7 @@ const configSchema = z.object({
       strictChatAllowlist: z.boolean().optional().default(DEFAULT_MULTI_AGENT.strictChatAllowlist ?? false),
       recoverAgentTabs: z.boolean().optional().default(DEFAULT_MULTI_AGENT.recoverAgentTabs),
       waitForSubAgents: z.boolean().optional().default(DEFAULT_MULTI_AGENT.waitForSubAgents ?? false),
+      wakePrimeOnWorkerFinish: z.boolean().optional().default(false),
       autoWorktrees: z.boolean().optional().default(DEFAULT_MULTI_AGENT.autoWorktrees ?? false),
       endSleepingWorkerProcesses: z.boolean().optional().default(DEFAULT_MULTI_AGENT.endSleepingWorkerProcesses ?? false),
       archiveWorkerChats: z.boolean().optional().default(DEFAULT_MULTI_AGENT.archiveWorkerChats ?? false)
@@ -560,6 +562,7 @@ const configSchema = z.object({
       strictChatAllowlist: DEFAULT_MULTI_AGENT.strictChatAllowlist ?? false,
       recoverAgentTabs: DEFAULT_MULTI_AGENT.recoverAgentTabs,
       waitForSubAgents: DEFAULT_MULTI_AGENT.waitForSubAgents ?? false,
+      wakePrimeOnWorkerFinish: false,
       autoWorktrees: DEFAULT_MULTI_AGENT.autoWorktrees ?? false,
       endSleepingWorkerProcesses: DEFAULT_MULTI_AGENT.endSleepingWorkerProcesses ?? false,
       archiveWorkerChats: DEFAULT_MULTI_AGENT.archiveWorkerChats ?? false

@@ -1,3 +1,4 @@
+import { browserWorkspaceAvailable, initBrowserWorkspace } from './browser-workspace.js';
 import { appBrand, refreshNativeBrand } from './app-brand.js';
 import { closeRemoteSessions } from './remote/ssh.js';
 import { sendDesktopInput, stopInputStartup } from './session/start-input.js';
@@ -50,6 +51,7 @@ import { setStuckNotifier } from './stuck-notice.js';
 import { flushSessions, getSession, getSessionOrNullIfMissing, initSessionStore, listSessions, readRecentEvents, setRecordingStorageLimit } from './session/store.js';
 import { runDueSchedules, safeFailureReason, type RunnerDeps } from './scheduled-runs.js';
 import { deliveryProof, enqueueInput, listInputs } from './session/input.js';
+import { wakeBrowserWork } from './browser-wake.js';
 import { createTurnNotifier } from './turn-notifications.js';
 import { clickFinishedChatNotification, finishedNoticeRetention } from './finished-notification-click.js';
 import { DEFAULT_RECORDING_STORAGE_GIB } from '../shared/session.js';
@@ -496,6 +498,7 @@ void app.whenReady().then(async () => {
     snapshotLogOnCrash(`${origin}: ${error.stack ?? error.message}`);
   });
   initConfigPath(userData);
+  await initBrowserWorkspace(userData).catch(error => logWarn(`browser workspace: ${error instanceof Error ? error.message : String(error)}`));
   initConnectorProofPath(userData);
   initWorkerArchivePath(userData);
   initBrowserProofPath(userData);
@@ -532,7 +535,10 @@ void app.whenReady().then(async () => {
   await loadWorkerArchive();
   // Worker chats are archived in ChatGPT when the setting is on: a little after their worker reports
   // its task done (#1701), and once the broker retired them for good (#1460).
-  onWorkerFinished((conversationId) => queueWorkerArchives([conversationId], Date.now(), WORKER_ARCHIVE_AFTER_FINISH_MS));
+  onWorkerFinished((conversationId) => {
+    queueWorkerArchives([conversationId], Date.now(), WORKER_ARCHIVE_AFTER_FINISH_MS);
+    if (getConfig().multiAgent.wakePrimeOnWorkerFinish === true) wakeBrowserWork();
+  });
   onWorkerChatsRetired((conversationIds) => queueWorkerArchives(conversationIds));
   await loadBrowserProof();
   // Plugins ChatGPT already showed the refresh feature are created: Setup need not wait for a call.
@@ -762,9 +768,9 @@ void app.whenReady().then(async () => {
   // URL to whichever browser instance last had focus, which is a different window — and can be
   // a browser without this extension in it — from the one holding chat A. That decision belongs
   // to the browser that owns the source chat; see bridge.ts::offerPlacement.
-  setBrowserOpener(async (url) => {
+  setBrowserOpener(async (url, separateWindow) => {
     // Let the command owner report launch failure; another browser may belong to another account.
-    await openInPreferredBrowser(url);
+    await openInPreferredBrowser(url, { separateWindow });
   });
 
   // Persistence is a process-lifetime dependency of the broker, not a feature-toggle
@@ -917,7 +923,7 @@ void app.whenReady().then(async () => {
   if (getConfig().controlApi.enabled) {
     startControlApi().catch((error: Error) => logWarn(`control API did not start: ${error.message}`));
   }
-  if (getConfig().ui.autoConnect) void connect();
+  if (getConfig().ui.autoConnect || (isBackgroundLaunch(process.argv) && browserWorkspaceAvailable())) void connect();
   void resumeUpdateRefresh().catch((error: Error) => logWarn(`update refresh did not resume: ${error.message}`));
 
   // Never awaited: an unreachable GitHub, a slow download or a broken release must not delay a

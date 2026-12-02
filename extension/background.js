@@ -1807,7 +1807,11 @@ async function authorizeDocument(sender, message) {
     await persistLive();
   }
   if (terminal) {
-    return { ok: false, error: !current || current === documentId ? 'tab_closed' : 'document_unregistered' };
+    // A speculative loading tombstone can outlive a soft navigation. A bootstrap
+    // may retry its existing claim handshake, but never gets authority while the
+    // tombstone is present. Retired/replaced documents still fail above.
+    return { ok: false, error: !current || current === documentId ? 'tab_closed' : 'document_unregistered',
+      ...(message.type === 'redeem' && current === documentId ? { retryable: true } : {}) };
   }
   if (current === documentId && !terminal) {
     if (requestedEpoch < currentEpoch) return { ok: false, error: 'stale_navigation' };
@@ -1850,7 +1854,9 @@ async function registerDocument(sender, message) {
   // permanent — content.js re-sends `register_document` on every failure and simply got the
   // same `tab_closed` forever.
   if (terminal && current === documentId && !(await terminalPredictionWrong(id, key, documentId))) {
-    return { ok: false, error: 'tab_closed' };
+    // Registration is allowed to retry after the browser settles, not to clear
+    // the tombstone while this could still be the dying document.
+    return { ok: false, error: 'tab_closed', retryable: true };
   }
   if (current && current !== documentId) await adoptFreshReloadProvisional(id, documentId);
   if (current && current !== documentId) retiredDocuments[key] = [...new Set([...retired, current])].slice(-8);
@@ -2239,6 +2245,7 @@ async function reconcileBackgroundWindow(policy) {
   if (policy.background !== true && !grouped) return;
   const managed = new Set((Array.isArray(policy.managedConversations) ? policy.managedConversations : []).map(cleanConversationId).filter(Boolean));
   const inputIds = new Set((Array.isArray(policy.inputs) ? policy.inputs : []).map(input => input?.id).filter(id => typeof id === 'string'));
+  const commandIds = new Set(Array.isArray(policy.commandIds) ? policy.commandIds : []);
   const owns = tab => {
     if (managed.has(conversationForTab(tab))) return true;
     try {
@@ -2248,7 +2255,9 @@ async function reconcileBackgroundWindow(policy) {
       // Catalog markers retain ownership across browser restart so the warm empty
       // document can be handed to the first authored input without another window.
       const catalogHelper = url.pathname === '/' && /^[a-f0-9-]{36}$/i.test(url.searchParams.get('cos-model-catalog') || '');
-      return (inputId && inputIds.has(inputId)) || catalogHelper;
+      const command = url.searchParams.get('clf') || new URLSearchParams(url.hash.slice(1)).get('clf');
+      return (inputId && inputIds.has(inputId)) || catalogHelper ||
+        (policy.workerWindow === true && command && commandIds.has(command));
     } catch { return false; }
   };
   // #128: group mode never moves tabs. Tabs the user dragged out stay out, and nothing is pulled
@@ -2307,10 +2316,10 @@ async function inAppGroup(tab) {
   return (await storedBackgroundGroup())?.id === tab.groupId;
 }
 /** Only app-owned windows are sized; no tab placement changes window focus/state. */
-async function createChatTab(url, background = false, active = !background) {
+async function createChatTab(url, background = false, active = !background, render = false) {
   if (!background) return createUserWindowTab(url, active);
   return inBackgroundWindow(async () => {
-    if (groupsAvailable()) {
+    if (!render && groupsAvailable()) {
       // A grouped tab is always inactive: selecting it would switch the user's own window.
       const grouped = await createGroupedTab(url);
       if (grouped) return grouped;
@@ -2318,14 +2327,17 @@ async function createChatTab(url, background = false, active = !background) {
     const existing = await storedBackgroundWindow();
     if (existing) {
       const lease = active ? await geckoOpeningLease().catch(() => null) : null;
-      return chrome.tabs.create({ url, windowId: existing.id, active: active && lease?.windowId !== existing.id });
+      const tab = await chrome.tabs.create({ url, windowId: existing.id, active: active && lease?.windowId !== existing.id });
+      // Firefox needs an active document in a paintable window to show the native model picker.
+      if (render && !lease && existing.state === 'minimized') await chrome.windows.update(existing.id, { state: 'normal', focused: false });
+      return tab;
     }
     // Chrome forbids geometry together with minimized state. Establish a small,
     // unfocused restore size first, then minimize only this newly owned window.
     const window = await chrome.windows.create({ url, type: 'normal', ...backgroundWindowBounds, focused: false });
     if (!Number.isInteger(window?.id) || !window.tabs?.[0]) throw new Error('background_window_not_ready');
     await rememberBackgroundWindow(window.id);
-    await chrome.windows.update(window.id, { state: 'minimized', focused: false });
+    if (!render) await chrome.windows.update(window.id, { state: 'minimized', focused: false });
     return window.tabs[0];
   });
 }
@@ -2550,8 +2562,10 @@ async function deliverDesktopInputs(inputs, background, reusableConversations = 
         token && !disconnected && elections[input.id] === election && election?.tab === latest.id && current(latest)) || geckoLease;
     };
     const marker = `cos-input=${encodeURIComponent(input.id)}`;
-    const candidates = tabs.filter(tab => matchesInput(input, tab));
+    const candidates = tabs.filter(tab => matchesInput(input, tab) && (!input.existingOnly ||
+      (target && conversationFromUrl(tab.url) === target && !tab.pendingUrl && !tab.discarded)));
     let tab = candidates.sort((a, b) => a.id - b.id)[0];
+    if (input.existingOnly && !tab) continue;
     // A new chat's first message cancelled before Send: the tab the app opened for it shows only
     // ChatGPT's start page and stayed open for good (2.1.40 release round). Only that exact, still
     // owned page closes, and only when it proves nothing was typed or sent there. This entry never
@@ -2592,6 +2606,7 @@ async function deliverDesktopInputs(inputs, background, reusableConversations = 
       elected = null;
     }
     if (elected?.tab != null) tab = candidates.find(candidate => candidate.id === elected.tab);
+    if (input.existingOnly && !tab) continue;
     // The tab opened on this linked Project's page for this new chat finished on ChatGPT's home,
     // its marker gone: ChatGPT sends a deleted or unavailable Project there (measured 2026-10-10).
     // Say so instead of leaving the message waiting with nothing on screen.
@@ -3933,7 +3948,7 @@ async function maintainOnce() {
   const chatgptAccess = typeof chrome.permissions?.contains === 'function'
     ? await chrome.permissions.contains({ origins: ['https://chatgpt.com/*'] }).catch(() => undefined) : undefined;
   if (intent !== connectionEpoch || !token || disconnected) return;
-  const reply = await call('/status', { method: 'POST', body: JSON.stringify({ openConversations, stalledConversations, canReveal: true, canExportImages: true,
+  const reply = await call('/status', { method: 'POST', body: JSON.stringify({ openConversations, stalledConversations, canReveal: true, canExportImages: true, supportsCompletionWake: true,
     chatGptSignedIn: chatGptSignedInState, ...(typeof chatgptAccess === 'boolean' ? { chatgptAccess } : {}),
     ...(extensionUpdateHold ? { updateHold: extensionUpdateHold } : {}) }) });
   if (intent !== connectionEpoch || !token || disconnected) return;
@@ -4740,7 +4755,82 @@ function approvalQuery(message) {
   return query;
 }
 
+async function callWorkspace(action, conversationId, data = {}, isCurrent) {
+  const { browserWorkspaceKey: key } = await chrome.storage.local.get('browserWorkspaceKey');
+  if (typeof key !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(key))
+    return { ok: false, error: 'workspace_key_missing' };
+  return call(conversationId === null ? '/workspace-permissions' : '/workspace', {
+    method: 'POST', timeoutMs: action === 'plan' ? MODEL_REQUEST_TIMEOUT_MS : REQUEST_TIMEOUT_MS,
+    body: JSON.stringify({ ...data, action, ...(conversationId === null ? {} : { conversationId }), key }), isCurrent
+  });
+}
+
 const HANDLERS = {
+  async workspace_permissions_open(_message, sender, source) {
+    if (!ownsDocument(source) || sender.frameId !== 0 || !isChatGptUrl(sender.url) || globalThis.__cosBrowserWorker)
+      return { ok: false, error: 'wrong_workspace_document' };
+    const url = chrome.runtime.getURL('workspace-permissions.html');
+    const tabs = await chrome.tabs.query({});
+    if (!ownsDocument(source) || !tabs.some(tab => tab.id === source.tab && !tab.pendingUrl && isChatGptUrl(tab.url)))
+      return { ok: false, error: 'stale_document' };
+    const existing = tabs.find(tab => tab.url === url);
+    if (existing?.windowId !== undefined) await chrome.windows.update(existing.windowId, { focused: true });
+    else await chrome.windows.create({ url, type: 'popup', width: 580, height: 460 });
+    return { ok: true };
+  },
+  async workspace_permissions(message, sender) {
+    const url = chrome.runtime.getURL('workspace-permissions.html');
+    if (sender.frameId !== 0 || sender.url !== url || sender.tab?.url !== url || globalThis.__cosBrowserWorker)
+      return { ok: false, error: 'wrong_workspace_document' };
+    const { action, name, path } = message;
+    if (action === 'list') return callWorkspace(action, null);
+    if (action === 'approve') return callWorkspace(action, null, { path });
+    if (action === 'revoke') return callWorkspace(action, null, { name, path });
+    return { ok: false, error: 'invalid_request' };
+  },
+  async workspace_submit(message, _sender, source) {
+    const id = cleanConversationId(message.conversationId);
+    if (!id || !ownsDocument(source) || globalThis.__cosBrowserWorker)
+      return { ok: false, error: 'wrong_workspace_document' };
+    const tab = await chrome.tabs.get(source.tab).catch(() => null);
+    if (!tab || tab.pendingUrl || conversationFromUrl(tab.url) !== id || !ownsDocument(source))
+      return { ok: false, error: 'stale_conversation' };
+    const { workspaceComposerEnabled } = await chrome.storage.local.get('workspaceComposerEnabled');
+    if (workspaceComposerEnabled !== true) return { ok: false, error: 'workspace_disabled' };
+    return callWorkspace('queue', id, {
+      id: message.id, dueAt: message.dueAt, text: message.text, mode: 'after-turn'
+    }, () => ownsDocument(source));
+  },
+  async workspace_ready(_message, _sender, source) {
+    if (!ownsDocument(source)) return { ok: false, error: 'stale_document' };
+    void maintain(true).catch(() => undefined);
+    return { ok: true };
+  },
+  async workspace(message, sender) {
+    // Only the extension-owned iframe can request a workspace action. Its tab must
+    // still display the exact conversation named in the iframe URL.
+    const expected = chrome.runtime.getURL('workspace.html');
+    const parts = typeof sender.url === 'string' ? sender.url.split('?') : [];
+    const id = cleanConversationId(new URLSearchParams(parts[1]).get('chat'));
+    const tab = tabId(sender);
+    if (parts[0] !== expected || !id || tab === null || !isChatGptUrl(sender.tab?.url) ||
+        conversationFromUrl(sender.tab.url) !== id || globalThis.__cosBrowserWorker) return { ok: false, error: 'wrong_workspace_document' };
+    const current = async () => {
+      const currentTab = await chrome.tabs.get(tab).catch(() => null);
+      return isChatGptUrl(currentTab?.url) && conversationFromUrl(currentTab.url) === id;
+    };
+    if (!await current()) return { ok: false, error: 'stale_conversation' };
+    const { type, action, ...args } = message;
+    const result = await callWorkspace(action, id, args);
+    if (!await current()) return { ok: false, error: 'stale_conversation' };
+    if (message.action !== 'open-workers' || !result.ok) return result;
+    return inBackgroundWindow(async () => {
+      const window = await storedBackgroundWindow();
+      if (!window) return { ok: false, error: 'no_worker_window' };
+      await chrome.windows.update(window.id, { state: 'normal', focused: true });
+      return result;
+    });
+  },
   // Only the tab this worker opened for that exact request may report on it. Creating the Project
   // navigates that tab to the Project's own page, which drops the marker, so the owner is kept.
   async project_create(message, _sender, source) {
@@ -5838,6 +5928,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     'goal_open',
     'settings_set',
     'settings_get',
+    'workspace_submit',
+    'workspace_ready',
+    'workspace_permissions_open',
     'repair_fiber',
     'redeem',
     'command_step',
@@ -6158,7 +6251,8 @@ async function placeSuccessorChat(raw, tabId) {
     query.push(...openingModelParams(model, effort));
     let created;
     try {
-      created = await createChatTab(`https://chatgpt.com/?${query.join('&')}#${marker}`, true);
+      const workerWindow = raw.workerWindow === true && geckoOpeningSupported();
+      created = await createChatTab(`https://chatgpt.com/?${query.join('&')}#${marker}`, true, workerWindow, workerWindow);
     } catch (error) {
       await failPlacement(`successor_tab_create_failed: ${placementError(error)}`);
       return;
@@ -6291,7 +6385,7 @@ async function acceptBrowserRevivals(data) {
  * opening an unproven tab is not.
  */
 async function reconcileDeferredRevivalsWithApp() {
-  if (deferredRevivals.length === 0) return true;
+  if (deferredRevivals.length === 0) return { workerWindow: false };
   const entries = deferredRevivals
     .map((entry) => ({ id: deferredRevivalId(entry?.id), conversationId: cleanConversationId(entry?.conversationId) }))
     .filter((entry) => entry.id && entry.conversationId)
@@ -6300,13 +6394,13 @@ async function reconcileDeferredRevivalsWithApp() {
     method: 'POST',
     body: JSON.stringify({ entries })
   });
-  if (!result.ok || !Array.isArray(result.data?.pending)) return false;
+  if (!result.ok || !Array.isArray(result.data?.pending)) return null;
 
   const pending = new Set(result.data.pending.filter((id) => typeof id === 'string'));
   const before = deferredRevivals.length;
   deferredRevivals = deferredRevivals.filter((entry) => pending.has(entry?.id));
   if (deferredRevivals.length !== before) await persistLive();
-  return true;
+  return { workerWindow: result.data.workerWindow === true };
 }
 
 /**
@@ -6332,7 +6426,8 @@ function recoverDeferredRevivals() {
     if (deferredRevivals.length !== before) await persistLive();
     if (deferredRevivals.length === 0) return;
 
-    if (!(await reconcileDeferredRevivalsWithApp()) || deferredRevivals.length === 0) return;
+    const routing = await reconcileDeferredRevivalsWithApp();
+    if (!routing || deferredRevivals.length === 0) return;
 
     let tabs = [];
     try {
@@ -6382,7 +6477,9 @@ function recoverDeferredRevivals() {
       try {
         // A worker revival is background work; do not select its tab in the user's window. In
         // tab-group mode it joins the app's group like every other background tab (#128).
-        const created = groupsAvailable() ? await createChatTab(url, true) : await createUserWindowTab(url, false);
+        const separate = routing.workerWindow && geckoOpeningSupported();
+        const created = separate ? await createChatTab(url, true, true, true) :
+          groupsAvailable() ? await createChatTab(url, true) : await createUserWindowTab(url, false);
         if (created && typeof created.id === 'number') tabs.push({ ...created, url });
       } catch {
         // Opening authority stays spent even if Chrome rejects creation. The app's command

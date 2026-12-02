@@ -2,6 +2,7 @@
  * Real Gecko/WebExtension lifecycle against a synthetic ChatGPT page and bridge.
  * Never uses the person's profile, account, installed add-on or running CoS.
  * Run: COS_TEST_GECKO=librewolf node scripts/verify-gecko-chat-opening.mjs
+ * Worker bootstrap with early URL cleanup: COS_GECKO_WORKERS=1 COS_GECKO_CASES=1 COS_TEST_GECKO=librewolf node scripts/verify-gecko-chat-opening.mjs
  */
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
@@ -15,6 +16,7 @@ import { stageFirefoxExtension } from './stage-firefox-extension.mjs';
 
 const count = Number(process.env.COS_GECKO_CASES || 20);
 assert(Number.isInteger(count) && count > 0 && count <= 100);
+const workerMode = process.env.COS_GECKO_WORKERS === '1';
 const work = await mkdtemp(path.join(os.tmpdir(), 'cos-gecko-opening-'));
 const profile = path.join(work, 'profile'), extension = path.join(work, 'extension');
 const output = path.resolve('outputs/gecko-chat-opening');
@@ -22,7 +24,7 @@ await mkdir(output, { recursive: true });
 await mkdir(profile);
 const cases = new Map(), sockets = new Set(), traffic = new Map();
 const baselineRef = process.env.COS_GECKO_BASELINE_REF || null;
-const report = { engine: null, scope: 'real isolated Gecko, synthetic provider and bridge', baselineRef, cases: [] };
+const report = { engine: null, scope: 'real isolated Gecko, synthetic provider and bridge', workerMode, baselineRef, cases: [] };
 let current = null, browser, socket, stopping = false;
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const wake = () => { for (const ws of sockets) if (ws.readyState === WebSocket.OPEN) ws.send('wake'); };
@@ -37,13 +39,36 @@ const server = http.createServer(async (req, res) => {
   const row = cases.get(body.id);
   if (route === '/hello') answer = { app: 'chat-on-steroids', bridge: 15, compatible: true, paired: false };
   else if (route === '/pair') answer = { token: 'isolated-fixture-token' };
-  else if (route === '/status') answer = {
-    ok: true, background: true, backgroundPlacement: 'window',
-    inputs: current && !current.done ? [{ id: current.id, conversationId: null }] : [],
-    inputOpeningIds: current && !current.done ? [current.id] : [],
-    inputSendingIds: current?.owner && !current.done ? [current.id] : [],
-    nonDiscardableConversations: [], commandIds: [], managedConversations: []
-  };
+  else if (route === '/status') {
+    const active = current && !current.done;
+    const placement = workerMode && active && !current.placementTaken
+      ? { id: current.id, background: true, workerWindow: true, active: false, homeConversationId: null }
+      : null;
+    if (placement) current.placementTaken = true;
+    answer = {
+      ok: true, background: true, backgroundPlacement: 'window',
+      ...(workerMode ? { workerWindow: true, placement } : {}),
+      inputs: !workerMode && active ? [{ id: current.id, conversationId: null }] : [],
+      inputOpeningIds: !workerMode && active ? [current.id] : [],
+      inputSendingIds: !workerMode && current?.owner && active ? [current.id] : [],
+      nonDiscardableConversations: [], commandIds: workerMode && active ? [current.id] : [], managedConversations: []
+    };
+  } else if (route === '/commands/redeem' && workerMode) {
+    if (!row || row.done || !body.client || body.conversationId || (row.owner && row.owner !== body.client)) answer = { command: null };
+    else {
+      row.redeems++;
+      row.owner = body.client;
+      row.claimedAt ??= Date.now();
+      answer = { command: { id: row.id, type: 'worker', agent: 'worker-1', text: row.text, expiresAt: row.started + 120000 } };
+    }
+  } else if (route === '/commands/ack' && workerMode && row) {
+    row.acks++;
+    if (body.client !== row.owner || body.status !== 'sent' || body.conversationId !== row.conversation) {
+      row.error = 'invalid worker receipt: ' + String(body.status) + ' ' + String(body.error || '');
+      answer = { ok: false };
+    } else row.ackedAt ??= Date.now();
+    row.done = true;
+  }
   else if (route === '/input/claim') {
     if (!row || row.done || (row.owner && row.owner !== body.owner)) answer = { ok: false };
     else if (body.authorize) {
@@ -84,7 +109,9 @@ const port = server.address().port;
 
 // Use the staged Firefox runtime. The only test substitution in the extension
 // is the discovery port, so it cannot discover the user's running bridge.
-await cp(await stageFirefoxExtension(), extension, { recursive: true });
+const staged = path.resolve('release', `gecko-opening-fixture-${randomUUID()}`);
+try { await cp(await stageFirefoxExtension(staged), extension, { recursive: true }); }
+finally { await rm(staged, { recursive: true, force: true }); }
 const bgFile = path.join(extension, 'background.js');
 const commit = baselineRef ? execFileSync('git', ['rev-parse', '--verify', baselineRef + '^{commit}'], { encoding: 'utf8' }).trim() : null;
 const bg = commit ? execFileSync('git', ['show', commit + ':extension/background.js'], { encoding: 'utf8' }) : await readFile(bgFile, 'utf8');
@@ -114,7 +141,7 @@ function provider(row) {
   const choices = [choice(1, 'standard'), choice(2, 'extended')];
   const state = { bucketSelections: choices, currentBucket: 1, selectedVersionEntry: version, currentSelection: choices[0] };
   const owner = { memoizedProps: { modelsData: { versions: [version] }, composerIntelligencePickerState: state, modelSwitcherDenialsBySlug: {} }, return: null };
-  const evidence = globalThis.fixtureEvidence = { loaded: performance.now(), visibility: document.visibilityState, hydrated: null, opened: 0, toggles: 0, sends: 0, frames: 0, visibilityChanges: [] };
+  const evidence = globalThis.fixtureEvidence = { loaded: performance.now(), visibility: document.visibilityState, hydrated: null, opened: 0, toggles: 0, sends: 0, frames: 0, visibilityChanges: [], markerCleaned: !location.search && !location.hash };
   document.addEventListener('visibilitychange', () => evidence.visibilityChanges.push(document.visibilityState));
   const hydrate = () => { trigger.__reactFiber$fixture = owner; evidence.hydrated = performance.now(); };
   const frame = () => { evidence.frames++; };
@@ -172,7 +199,7 @@ function provider(row) {
     editor.textContent = '';
   });
 }
-const html = row => `<!doctype html><html lang="en"><title>Isolated CoS provider</title><body>
+const html = row => `<!doctype html><html lang="en"><title>Isolated CoS provider</title>${workerMode ? "<script>history.replaceState(null,'','/')</script>" : ''}<body>
 <main><div id="thread"></div><form><div id="prompt-textarea" contenteditable="true" role="textbox" style="min-height:30px"><p><br></p></div>
 <div data-testid="composer-trailing-actions"><button type="button" id="model" data-codex-intelligence-trigger>Model</button><button type="button" data-testid="send-button">Send</button></div></form></main>
 <script>(${provider.toString()})(${JSON.stringify(row)})</script></body></html>`;
@@ -217,7 +244,7 @@ try {
     if (message.method !== 'network.beforeRequestSent' || !message.params.isBlocked) return;
     const request = message.params.request;
     const url = new URL(request.url);
-    const row = cases.get(url.searchParams.get('cos-input'));
+    const row = cases.get(url.searchParams.get(workerMode ? 'clf' : 'cos-input'));
     if (row) { row.loads++; row.context = message.params.context; }
     const body = row ? html({ mode: row.mode, conversation: row.conversation, message: row.message })
       : url.pathname === '/api/auth/session' ? '{"user":{"name":"Fixture account"}}' : '{}';
@@ -241,9 +268,9 @@ try {
     const row = { id: randomUUID(), conversation: randomUUID(), message: randomUUID(), text: 'Isolated opening ' + index,
       mode: process.env.COS_GECKO_MODE || ['timer', 'timer', 'frame', 'frame', 'deferred-portal'][index % 5],
       effort: process.env.COS_GECKO_EFFORT || (index % 5 === 1 || index % 5 >= 3 ? 'high' : 'medium'),
-      loads: 0, acks: 0, authorizations: 0, started: Date.now() };
+      loads: 0, acks: 0, authorizations: 0, redeems: 0, started: Date.now() };
     cases.set(row.id, row); current = row; wake();
-    try { await until(() => row.done, 25000, 'input receipt'); }
+    try { await until(() => row.done, 25000, workerMode ? 'worker receipt' : 'input receipt'); }
     catch (error) { row.error = error.message; }
     row.elapsedMs = (row.ackedAt || Date.now()) - row.started;
     if (row.context) {
@@ -256,7 +283,7 @@ try {
       row.windows = await until(async () => {
         const windows = (await bidi('browser.getClientWindows')).clientWindows;
         const owned = windows.filter(window => !baselineWindows.some(before => before.clientWindow === window.clientWindow));
-        if (owned.length === 1 && owned[0].state === 'minimized') return windows;
+        if (owned.length === 1 && (workerMode ? owned[0].state === 'normal' : owned[0].state === 'minimized')) return windows;
         row.windows = windows;
         return null;
       }, 4000, 'owned background window restoration');
@@ -268,11 +295,12 @@ try {
       after.clientWindow === before.clientWindow && after.active === before.active));
     const contexts = (await bidi('browsingContext.getTree')).contexts;
     row.baselineContextsUnchanged = baseline.every(id => contexts.some(context => context.context === id && context.url === 'about:blank'));
-    row.success = !!row.ackedAt && row.authorizations === 1 && row.acks === 1 && row.loads === 1 &&
+    row.success = !!row.ackedAt && row.acks === 1 && row.loads === 1 &&
       row.page?.sends === 1 && row.page.sentText === row.text &&
-      row.page.sentEffort === (row.effort === 'high' ? 'extended' : 'standard') &&
       row.windowRestored && userWindowUnchanged && row.baselineContextsUnchanged &&
-      row.page.toggles === (row.effort === 'high' ? 1 : 0);
+      (workerMode ? row.redeems === 1 && row.page.markerCleaned && row.page.toggles === 0
+        : row.authorizations === 1 && row.page.sentEffort === (row.effort === 'high' ? 'extended' : 'standard') &&
+          row.page.toggles === (row.effort === 'high' ? 1 : 0));
     report.cases.push({ ...row, owner: undefined });
     console.log(JSON.stringify({ index, mode: row.mode, effort: row.effort, success: row.success, elapsedMs: row.elapsedMs,
       error: row.error, loads: row.loads, page: row.page, windowRestored: row.windowRestored, windows: row.windows,
@@ -294,7 +322,7 @@ try {
     const percentile = fraction => durations[Math.ceil(durations.length * fraction) - 1];
     report.latencyMs = { min: durations[0], median: percentile(0.5), p95: percentile(0.95), max: durations.at(-1) };
   }
-  await writeFile(path.join(output, baselineRef ? 'baseline.json' : 'verification.json'), JSON.stringify(report, null, 2));
+  await writeFile(path.join(output, workerMode ? 'worker-verification.json' : baselineRef ? 'baseline.json' : 'verification.json'), JSON.stringify(report, null, 2));
   console.log('Summary:', report.successes, '/', report.cases.length);
   if (report.failures) process.exitCode = 1;
 } finally {

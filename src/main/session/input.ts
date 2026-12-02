@@ -39,6 +39,7 @@ import { autoSelectManagedSkills } from '../skill-routing.js';
 import { SEND_CHECK_RETRY_MS, type SendCheckKind } from '../send-check.js';
 import { asksForImage } from './image-request.js';
 import { readyForWake } from '../worker-archive.js';
+import { pendingPrimeCompletionWakes } from '../agents.js';
 
 /** ChatGPT's own conversation and message ids; synthetic interim ids never name a branch point. */
 const NATIVE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -132,7 +133,9 @@ const entrySchema = inputArgs.extend({
   /** One checkpoint shares this browser send and its receipt with the user's correction. */
   companionInputId: z.string().uuid().optional(),
   /** `rotation`: the app's automatic continue that starts a fresh turn in a long one (#1402). */
-  purpose: z.enum(['user', 'decision', 'rotation']).optional(),
+  purpose: z.enum(['user', 'decision', 'rotation', 'worker-report']).optional(),
+  /** Internal broker tickets, never accepted through inputArgs or browser Workspace admission. */
+  workerReportWakeIds: z.array(z.string().uuid()).min(1).max(200).optional(),
   lifetime: z.literal('temporary-planner').optional(),
   decisionSourceSessionId: z.string().min(8).max(64).optional(),
   response: z.string().max(16000).optional(),
@@ -203,6 +206,7 @@ export function automaticSendKind(row: Pick<InputEntry, 'recovery' | 'purpose' |
   // An automatic Continue sent as an ordinary message is still the app's own send (CodeRabbit on #1960).
   if (row.recovery || row.continuedFrom === 'recovery') return 'continue';
   if (row.purpose === 'rotation' || row.afterStop) return 'fresh-turn';
+  if (row.purpose === 'worker-report') return 'worker-message';
   if (row.scheduled) return 'scheduled';
   return null;
 }
@@ -350,8 +354,22 @@ export async function sessionInputPolicy(sessionId: string, observedActivity?: I
 }
 /** How late a page may report a deliberate tab close after the person closed it. */
 const CLOSE_REPORT_GRACE_MS = 5_000;
+function workerReportPending(row: InputEntry): boolean {
+  if (row.purpose !== 'worker-report') return true;
+  if (!row.conversationId || !row.workerReportWakeIds?.length) return false;
+  const pending = new Set(pendingPrimeCompletionWakes(row.conversationId, true));
+  return row.workerReportWakeIds.some(id => pending.has(id));
+}
+async function workerReportDestination(row: InputEntry): Promise<boolean> {
+  if (!workerReportPending(row) || !row.sessionId || !row.conversationId) return false;
+  const session = await getSession(row.sessionId);
+  return !!session && session.conversationId === row.conversationId && session.browserRecoveryDismissedAt === undefined &&
+    session.lastTurnOutcome !== 'stopped' && session.origin?.kind !== 'worker' && session.origin?.kind !== 'helper' &&
+    !isChatBlocked(row.conversationId) && !await conversationWasSuperseded(row.conversationId);
+}
 async function browserInputAllowed(entry: InputEntry): Promise<boolean> {
   if (entry.error?.startsWith('Local chat setup failed:')) return false;
+  if (entry.purpose === 'worker-report' && !await workerReportDestination(entry)) return false;
   // Scheduled messages are always browser sends after the chat is idle. Refuse any
   // legacy or malformed row that still carries active-turn/tool custody.
   if (entry.scheduled && (entry.directTurn || entry.transportIntent === 'tool' ||
@@ -428,7 +446,7 @@ export function hasEligibleToolInput(sessionId: string, finishBoundary = false):
     for (const row of current) {
       // A scheduled run is owned exclusively by the browser route, including
       // when it is still 'auto' and a tool call happens before its page Send.
-      if (row.sessionId !== sessionId || row.scheduled || row.dueAt > Date.now()) continue;
+      if (row.sessionId !== sessionId || row.scheduled || row.purpose === 'worker-report' || row.dueAt > Date.now()) continue;
       if (row.attachments?.length && row.attachmentDelivery !== 'tool' && row.delivery !== 'tool') continue;
       if (row.mode === 'after-turn' || (row.mode === 'finish' && !finishBoundary)) continue;
       if (row.mode === 'finish' && row !== head) continue;
@@ -888,7 +906,7 @@ export function retryUnclaimedInput(id: string): Promise<InputEntry | null> {
         !Number.isFinite(row.pickupFailedAt) || (row.pickupRetryCount !== undefined && row.pickupRetryCount !== 0) ||
         now - row.pickupFailedAt! < UNCLAIMED_PICKUP_RETRY_MIN_MS || now - row.pickupFailedAt! > UNCLAIMED_PICKUP_RETRY_MAX_AGE_MS ||
         now < row.createdAt || now - row.createdAt > UNCLAIMED_PICKUP_RETRY_MAX_AGE_MS || row.sendAuthorizedAt !== undefined || row.deliveredAt !== undefined ||
-        row.mode !== 'auto' || row.transportIntent !== 'browser' || row.purpose === 'decision' || row.opening || row.requiresAuthorization ||
+        row.mode !== 'auto' || row.transportIntent !== 'browser' || row.purpose === 'decision' || row.purpose === 'worker-report' || row.opening || row.requiresAuthorization ||
         row.cancelledByUser || row.recovery || row.silenceBoundary || row.finishOwner || row.directTurn || row.queuedTurn ||
         row.companionInputId || row.attachments?.length || row.images?.length || row.toolImages?.length || row.delivery ||
         row.attachmentDelivery || row.toolTurnId || row.automation || row.objective || row.stages?.length || row.loopAfterTurn ||
@@ -912,7 +930,7 @@ export function retryUnclaimedInput(id: string): Promise<InputEntry | null> {
     return next;
   });
 }
-type InputCommitOptions = { notify?: boolean };
+type InputCommitOptions = { notify?: boolean; conversationId?: string };
 async function commit(next: InputEntry[], options: InputCommitOptions = {}): Promise<void> {
   // A temporary planner keeps only ownership metadata across restart, never its task or answer.
   const durableRows = (rows: InputEntry[]) => rows.map(row => row.lifetime === 'temporary-planner'
@@ -952,6 +970,7 @@ async function transition(current: InputEntry[], next: InputEntry[], automated: 
 /** Freeze the exact transport bytes with its durable claim, never the authored enqueue payload. */
 async function prepare(entry: InputEntry, suffix = ''): Promise<InputEntry> {
   if (entry.purpose === 'decision') return entry;
+  if (entry.purpose === 'worker-report') return { ...entry, deliveryText: entry.text };
   // Generated openings and plans cannot replace the user's complete request.
   // Keep the authored text intact; freeze the complete objective in the same
   // delivery claim so retries cannot reconstruct a different opening message.
@@ -1027,6 +1046,8 @@ async function target(entry: InputEntry): Promise<string | null> {
   const session = await getSession(entry.sessionId);
   if (entry.opening && session?.origin?.kind === 'desktop' && !session.conversationId) return null;
   if (!session?.conversationId) throw new Error('This recording has no ChatGPT conversation');
+  if (entry.purpose === 'worker-report' && session.conversationId !== entry.conversationId)
+    throw new Error('The worker report belongs to a different prime conversation');
   if (isChatBlocked(session.conversationId)) throw new Error('Unblock this conversation before sending');
   return session.conversationId;
 }
@@ -1121,6 +1142,35 @@ async function materializeOpening(entry: InputEntry): Promise<void> {
  * after the turn, and a message of the user's own replaces it before it is handed out. Filed only
  * for that exact running turn, never beside another pending message, never for Pro or a blocked chat.
  */
+/** Coalesce newly completed worker reports into a single browser-only notification.
+ * The report itself stays in the authenticated MCP inbox. Stable broker IDs make a
+ * repeated status pass (or crash between the two durable writes) idempotent. */
+export function fileWorkerReportInput(sessionId: string, conversationId: string, ids: readonly string[]): Promise<string[]> {
+  return serial(async () => {
+    const pending = new Set(pendingPrimeCompletionWakes(conversationId));
+    const wanted = [...new Set(ids)].filter(id => pending.has(id)).slice(0, 200);
+    if (!wanted.length) return [];
+    const current = await load();
+    const covered = new Set(current.filter(row => row.purpose === 'worker-report' && row.conversationId === conversationId)
+      .flatMap(row => row.workerReportWakeIds ?? []));
+    const existing = wanted.filter(id => covered.has(id));
+    if (existing.length) return existing;
+    if (current.some(row => row.sessionId === sessionId && !terminal(row))) return [];
+    const now = Date.now();
+    const row: InputEntry = { id: wanted[0]!, sessionId, conversationId, owner: null, state: 'queued', mode: 'auto',
+      text: '[CoS automatic worker completion notice] One or more of your delegated workers have finished. Call agents action=status once to collect their reports. Continue the existing user task as appropriate; verify findings before relying on them. Do not start unrelated work.',
+      authoredSource: 'none', purpose: 'worker-report', workerReportWakeIds: wanted,
+      transportIntent: 'browser', dueAt: now, createdAt: now, model: null, reasoningEffort: null };
+    if (!await workerReportDestination(row)) return [];
+    const policy = await sessionInputPolicy(sessionId);
+    if (!policy.browserAllowed || !policy.settled || !await workerReportDestination(row)) return [];
+    assertSessionNotRemoving(sessionId, 'enqueue input');
+    await commit(append(current, row));
+    noteAutomaticReply(conversationId, row.text);
+    return wanted;
+  });
+}
+
 export function fileRotationInput(sessionId: string, turnId: string): Promise<InputEntry | null> {
   return serial(async () => {
     const current = await load();
@@ -1245,6 +1295,10 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
     const retryOpening = !!(input.sessionId && requestedSession?.origin?.kind === 'desktop' && !requestedSession.conversationId &&
       previousOpening && terminal(previousOpening) && neverAuthorized(previousOpening));
     const requestedMode = input.mode;
+    // A Workspace request with no exact current turn should wait for the browser to
+    // be idle. An after-turn row would require a new completion and park forever.
+    const workspaceIdleSend = options.conversationId !== undefined && requestedMode === 'after-turn' && !queuedTurn;
+    if (workspaceIdleSend) input.mode = 'auto';
     let toolImages: InputImage[] | undefined;
     let injectionOwner: { conversationId: string; turnId: string } | undefined;
     // Inject now reaches the model only as a real message (see sessionInputPolicy): when the running
@@ -1278,9 +1332,9 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
     }
     // Unattributed work can fence browser Send without making this chat a tool recipient.
     // Leave that input neutral until the existing serialized claim selects a safe transport.
-    const transportIntent = scheduled ? 'browser' as const : toolDelivery ? 'tool' as const : input.attachments?.length ? 'browser' as const : input.mode === 'auto' && !finishOwner
+    const transportIntent = scheduled || workspaceIdleSend ? 'browser' as const : toolDelivery ? 'tool' as const : input.attachments?.length ? 'browser' as const : input.mode === 'auto' && !finishOwner
       ? policy?.canInject ? 'tool' as const : !policy || policy.browserAllowed || policy.directTurn ? 'browser' as const : undefined : undefined;
-    const directTurn = !scheduled && !toolDelivery && input.mode === 'auto' && !finishOwner && input.dueAt <= Date.now() ? policy?.directTurn : null;
+    const directTurn = !scheduled && !workspaceIdleSend && !toolDelivery && input.mode === 'auto' && !finishOwner && input.dueAt <= Date.now() ? policy?.directTurn : null;
     const entry: InputEntry = { ...input, ...(queuedTurn ? { queuedTurn } : {}), ...(toolImages ? { toolImages } : {}), ...(directTurn ? { directTurn } : {}),
       ...(injectionOwner ? { toolTurnId: injectionOwner.turnId } : {}), ...(transportIntent ? { transportIntent } : {}),
       ...(!scheduled && requestedMode !== input.mode ? { requestedMode } : {}), ...(finishOwner ? { finishOwner } : {}), state: 'queued', owner: null, createdAt: Date.now(), conversationId: null };
@@ -1301,6 +1355,7 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
     }
     if (retryOpening) { entry.opening = true; entry.requestedSessionId = input.sessionId; }
     entry.conversationId = await target(entry);
+    if (options.conversationId && entry.conversationId !== options.conversationId) throw new Error('The chat changed before the prompt was queued');
     if (!input.sessionId) {
       entry.opening = true;
       entry.sessionId = input.id;
@@ -1342,7 +1397,8 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
     // Offered tool receipts retain their identity until a later request proves receipt.
     const prioritized = !finishOwner ? current.map(row => row.sessionId === entry.sessionId &&
       ((row.finishOwner && row.state === 'queued') || (row.recovery && !terminal(row) && row.sendAuthorizedAt === undefined) ||
-        (row.purpose === 'rotation' && !terminal(row) && row.sendAuthorizedAt === undefined))
+        (row.purpose === 'rotation' && !terminal(row) && row.sendAuthorizedAt === undefined) ||
+        (row.purpose === 'worker-report' && !terminal(row) && row.sendAuthorizedAt === undefined))
       ? { ...row, state: 'cancelled' as const, error: 'Replaced by your new instruction before delivery.' } : row) : current;
     let next = append(prioritized, entry, !scheduled && input.mode === 'auto' && !finishOwner && policy?.canInject === true);
     // A finish plan belongs to an existing session now. Publish every editable
@@ -1503,12 +1559,12 @@ async function publishHistory(): Promise<void> {
     catch { /* the durable delivery receipt remains; canonical retry is idempotent */ }
   }
 }
-export function cancelInput(id: string): Promise<boolean> {
+export function cancelInput(id: string, conversationId?: string): Promise<boolean> {
   return serial(async () => {
     const current = await load();
     const selected = current.find((entry) => entry.id === id);
     const found = selected && (companionOf(current, selected) ?? selected);
-    if (!found || !['queued', 'browser', 'failed', 'cancelled'].includes(found.state)) return false;
+    if (!found || (conversationId && found.conversationId !== conversationId) || !['queued', 'browser', 'failed', 'cancelled'].includes(found.state)) return false;
     await commit(current.map((entry) => sameDelivery(found, entry) ? { ...entry, state: 'cancelled', cancelledByUser: true,
       error: found.state === 'browser' ? found.requiresAuthorization && found.sendAuthorizedAt === undefined
         ? 'Not sent: this delivery was cancelled before Send was authorized.'
@@ -1645,6 +1701,11 @@ export function authorizeBrowserInput(id: string, owner: string, conversationId:
     const current = await load();
     const row = current.find(row => row.id === id && row.owner === owner && row.state === 'browser' && row.conversationId === conversationId);
     if (!row || row.sendAuthorizedAt !== undefined || companionOf(current, row)) return false;
+    if (row.purpose === 'worker-report' && (!await workerReportDestination(row) ||
+        current.some(other => other !== row && other.sessionId === row.sessionId && !terminal(other)))) {
+      await commit(current.map(entry => entry === row ? { ...entry, state: 'cancelled', error: 'Worker report notice no longer needed or other input takes priority.' } : entry));
+      return false;
+    }
     if (row.scheduled && row.sessionId && hasPendingUserInput(current, row.sessionId)) {
       // Authored work can arrive after this scheduled row was claimed. The claim
       // has no Send authority yet, so release the same UUID and let user work go first.
@@ -1684,6 +1745,7 @@ export function authorizeBrowserInput(id: string, owner: string, conversationId:
       if (!companion || !session || !queuedAfterTurn({ ...companion, state: 'queued' }, session)) return false;
     }
     await commit(current.map(entry => sameDelivery(row, entry) ? { ...entry, sendAuthorizedAt: Date.now() } : entry));
+    if (row.purpose === 'worker-report' && !await browserInputAllowed(row)) return false;
     // Recorder work is serialized independently and can arrive during the durable
     // claim write. Keep the spent claim, but never publish stale Send permission.
     if (row.recovery && !await recoveryCurrent(row)) return false;
@@ -2174,10 +2236,19 @@ async function completedStageBoundary(entry: InputEntry, current: InputEntry[]):
       row.dueAt <= Date.now() && ['queued', 'browser', 'tool'].includes(row.state))) return null;
   return turnId;
 }
-export function pendingBrowserInputs(): Promise<Array<{ id: string; conversationId: string | null; recovery?: { questionId: string; stop: boolean }; silenceTurnId?: string; directTurn?: InputEntry['directTurn']; supersededConversationId?: string; lifetime?: 'temporary-planner'; project?: string; branch?: { conversationId: string; messageId: string }; edit?: { messageId: string } }>> {
+export function pendingBrowserInputs(): Promise<Array<{ id: string; conversationId: string | null; existingOnly?: true; recovery?: { questionId: string; stop: boolean }; silenceTurnId?: string; directTurn?: InputEntry['directTurn']; supersededConversationId?: string; lifetime?: 'temporary-planner'; project?: string; branch?: { conversationId: string; messageId: string }; edit?: { messageId: string } }>> {
   return serial(async () => {
-    const result: Array<{ id: string; conversationId: string | null; recovery?: { questionId: string; stop: boolean }; silenceTurnId?: string; directTurn?: InputEntry['directTurn']; supersededConversationId?: string; lifetime?: 'temporary-planner'; project?: string; branch?: { conversationId: string; messageId: string }; edit?: { messageId: string } }> = [];
-    const current = await load();
+    const result: Array<{ id: string; conversationId: string | null; existingOnly?: true; recovery?: { questionId: string; stop: boolean }; silenceTurnId?: string; directTurn?: InputEntry['directTurn']; supersededConversationId?: string; lifetime?: 'temporary-planner'; project?: string; branch?: { conversationId: string; messageId: string }; edit?: { messageId: string } }> = [];
+    let current = await load();
+    // A report collected by a normal tool call, a disabled setting or a closed/stopped
+    // prime must not leave a stale generated message blocking its real user input.
+    const retired = new Set<string>();
+    for (const row of current) if (row.purpose === 'worker-report' && !terminal(row) && row.sendAuthorizedAt === undefined &&
+        !await workerReportDestination(row)) retired.add(row.id);
+    if (retired.size) {
+      current = current.map(row => retired.has(row.id) ? { ...row, state: 'cancelled', error: 'Worker report notice no longer needed.' } : row);
+      await commit(current);
+    }
     const slotHeld = new Map<string, NonNullable<InputEntry['slotHold']>>();
     const scheduledPickupStarts = new Map<string, number>();
     const scheduledPickupPauses = new Set<string>();
@@ -2215,6 +2286,7 @@ export function pendingBrowserInputs(): Promise<Array<{ id: string; conversation
         const silenceTurnId = entry.silenceBoundary?.turnId ?? (end?.kind === 'turn_end' && end.outcome === 'failed' &&
           end.reason === 'thinking_failed' && end.turnId && await eligibleStageEnd(entry) === end.turnId ? end.turnId : undefined);
         result.push({ id: entry.id, conversationId,
+          ...(entry.purpose === 'worker-report' ? { existingOnly: true as const } : {}),
           ...(entry.recovery ? { recovery: { questionId: entry.recovery.questionId, stop: entry.silenceBoundary?.nativeBusy === true && entry.recovery.phase === 'ready' } } : {}),
           ...(silenceTurnId ? { silenceTurnId } : {}),
           ...(entry.directTurn ? { directTurn: entry.directTurn } : {}),
@@ -2615,6 +2687,8 @@ export function claimBrowserInput(id: string, owner: string, conversationId: str
     const current = await load();
     const entry = current.find((row) => row.id === id);
     if (!entry || !preparable(entry) || (entry.state === 'browser' && !requiresAuthorization) || entry.dueAt > Date.now() || !owner) return null;
+    if (entry.purpose === 'worker-report' && (!requiresAuthorization || !await workerReportDestination(entry) ||
+        current.some(other => other !== entry && other.sessionId === entry.sessionId && !terminal(other)))) return null;
     if (entry.recovery && entry.state === 'browser' && entry.owner !== owner) return null;
     if (entry.recovery?.reloadOwner === owner) return null;
     if (companionOf(current, entry)) return null;
@@ -2689,7 +2763,7 @@ export function claimBrowserInput(id: string, owner: string, conversationId: str
     }
     // Preparation may await project and prompt reads. Recheck scheduled custody
     // immediately before the durable browser claim so a newly active turn holds it.
-    if (entry.scheduled && !(await browserInputAllowed(entry))) return null;
+    if ((entry.scheduled || entry.purpose === 'worker-report') && !(await browserInputAllowed(entry))) return null;
     await transition(current, current.map((row) => row === entry ? claimed : row === companion ? { ...row,
       state: 'browser', owner, conversationId, offeredAt: claimed.offeredAt, requiresAuthorization, completedTurnId: claimed.completedTurnId } : row),
       entry.state === 'queued' && entry.automation && conversationId && entry.purpose !== 'decision' ? [claimed] : [], 'before-send');
@@ -2869,7 +2943,7 @@ export function offerToolInput(sessionId: string | null | undefined, conversatio
     const prepareEntry = async (entry: InputEntry): Promise<InputEntry> => {
       // Schedules are never injected into a model response, even if a legacy or
       // externally supplied row still says `auto` or carries tool delivery state.
-      if (entry.scheduled) return entry;
+      if (entry.scheduled || entry.purpose === 'worker-report') return entry;
       if (entry.sessionId !== sessionId || entry.dueAt > Date.now()) return entry;
       if (entry.attachments?.length && entry.attachmentDelivery !== 'tool' && entry.delivery !== 'tool') return entry;
       if (entry.delivery === 'tool' && entry.toolTurnId !== activeToolTurn) return entry;

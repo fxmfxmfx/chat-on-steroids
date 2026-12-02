@@ -819,6 +819,32 @@ function allFamilies(): Family[] {
   return [...runs.values(), ...dormantRuns.values()];
 }
 
+/** Read-only projection of broker-authored completion wake tickets, including parked families. */
+export function pendingPrimeCompletionWakes(conversationId: string, includeQueued = false): string[] {
+  if (!getConfig().multiAgent.enabled || getConfig().multiAgent.wakePrimeOnWorkerFinish !== true) return [];
+  return [...new Set(allFamilies().filter(owner => owner.primeConversationId === conversationId)
+    .flatMap(owner => owner.agents.get(PRIME_ID)?.queue ?? [])
+    .filter(message => message.ackedAt === null && message.offers === 0 && !unpublishedMessages.has(message) &&
+      (includeQueued || !message.completionWakeQueued) && typeof message.completionWakeId === 'string')
+    .map(message => message.completionWakeId!))];
+}
+
+/** The browser outbox must commit first. Marking a wake never acknowledges its report. */
+export async function markPrimeCompletionWakesQueued(conversationId: string, ids: readonly string[]): Promise<void> {
+  const wanted = new Set(ids);
+  let marked = false;
+  for (const owner of allFamilies()) {
+    if (owner.primeConversationId !== conversationId) continue;
+    for (const message of owner.agents.get(PRIME_ID)?.queue ?? []) {
+      if (message.completionWakeId && wanted.has(message.completionWakeId) && !message.completionWakeQueued) {
+        message.completionWakeQueued = true;
+        marked = true;
+      }
+    }
+  }
+  if (marked) { changed(); await persistCriticalSwarmNow(); }
+}
+
 /** Setup-profile ids come from validated config/endpoint state, never model arguments. */
 function setupProfileId(value: unknown): string | undefined {
   return typeof value === 'string' && value.length >= 1 && value.length <= 64 ? value : undefined;
@@ -3246,6 +3272,8 @@ function planFinish(agent: Agent, result: string): { info: AgentInfo; report: Ag
     PRIME_ID,
     `[${agent.info.id} ${terminal ? 'finished' : 'reported'}] ${info.result}${caveat}${capacity}`
   );
+  if (agent.info.reviewer !== true && getConfig().multiAgent.wakePrimeOnWorkerFinish === true)
+    report.completionWakeId = randomUUID();
   return { info, report };
 }
 

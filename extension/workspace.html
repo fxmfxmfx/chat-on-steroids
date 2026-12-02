@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Chat On Steroids</title>
+  <link rel="stylesheet" href="workspace.css">
+  <script src="i18n.js" defer></script>
+  <script src="workspace.js" defer></script>
+</head>
+<body>
+  <main>
+    <p id="status" role="status"></p>
+    <section id="access" hidden>
+      <label id="keyLabel" for="key">Choose the local browser-workspace.key file</label>
+      <input id="key" type="file" accept=".key">
+    </section>
+    <form id="compose" hidden>
+      <label id="promptLabel" for="prompt">Prompt</label>
+      <textarea id="prompt" rows="4" maxlength="16000" dir="auto" required></textarea>
+      <div id="stages"></div>
+      <div class="actions">
+        <button id="plan" type="button">Draft workflow</button>
+        <label><input id="afterTurn" type="checkbox" checked> <span id="afterLabel">After the current turn</span></label>
+        <button id="queue" type="submit">Queue prompt</button>
+      </div>
+    </form>
+    <section id="queueSection" hidden>
+      <header><h2 id="queueHeading">Prompt queue</h2><button id="refresh" type="button">Refresh</button></header>
+      <ul id="items"></ul>
+    </section>
+    <section id="workersSection" hidden>
+      <header><h2 id="workersHeading">Subagents</h2><button id="workersButton" type="button">Open subagent window</button></header>
+      <ul id="workers"></ul>
+    </section>
+  </main>
+</body>
+</html>

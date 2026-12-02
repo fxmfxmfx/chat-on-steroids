@@ -183,7 +183,18 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
   rmSync(userData, { recursive: true, force: true });
+});
+
+it('leaves release updates to Guix for a managed installation', async () => {
+  vi.stubEnv('COS_GUIX_MANAGED', '1');
+  const { asked } = github({ fail: 'release' });
+  startUpdateChecks();
+  await checkForUpdates();
+  await checkForUpdatesIfStale();
+  expect(asked).toEqual([]);
+  expect(updateStatus().stage).toBe('idle');
 });
 
 describe('the file Get update opens for an installation that cannot update itself', () => {

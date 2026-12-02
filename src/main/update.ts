@@ -218,6 +218,7 @@ export async function restoreUpdateHandoff(): Promise<void> {
 }
 
 export function startUpdateChecks(): void {
+  if (process.env.COS_GUIX_MANAGED === '1') return;
   void restoreUpdateHandoff();
   if (recheck) clearInterval(recheck);
   recheck = setInterval(() => void checkForUpdates(), RECHECK_MS);
@@ -255,6 +256,7 @@ export function checkForUpdatesIfStale(now = Date.now()): Promise<void> {
  * from downloading the same installer twice.
  */
 export function checkForUpdates(): Promise<void> {
+  if (process.env.COS_GUIX_MANAGED === '1') return Promise.resolve();
   if (pass) return pass;
   // The pass, its failure and its retry all belong to the reset they started under.
   const run = passGeneration.run(generation, () => runPass()

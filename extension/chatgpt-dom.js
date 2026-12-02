@@ -3568,6 +3568,9 @@ var CLF_DOM = (() => {
     // model owner. A quoted attribute or an effort value alone cannot authorize it.
     return observed.length === 1 ? observed[0] : candidates.length === 1 && !candidates[0].matches(reported) ? candidates[0] : null;
   }
+  function pickerTriggerExpanded(node = modelPickerTrigger()) {
+    return node?.getAttribute('aria-expanded') === 'true';
+  }
   /** Match the row's leading name, excluding secondary captions and decorations. */
   function pickerVersionNamed(row, expected) {
     const text = node => String(node.textContent || '').replace(/\s+/g, ' ').trim();
@@ -3585,7 +3588,7 @@ var CLF_DOM = (() => {
     const shown = node => node && !node.closest('[hidden],[aria-hidden="true"],[inert]') && node.getClientRects().length > 0;
     const picker = () => document.querySelector(PICKER);
     const trigger = modelPickerTrigger;
-    let motion = null, openingRefusal = null;
+    let motion = null, openingRefusal = null, pendingTrigger = null;
     const openPicker = () => {
       const panel = picker();
       return panel && panel.closest('[role="menu"],[role="dialog"]')?.getAttribute('data-state') !== 'closed' ? panel : null;
@@ -3611,12 +3614,27 @@ var CLF_DOM = (() => {
     const state = predicate => wait(async () => { const value = await read(); return value && (!predicate || predicate(value)) ? value : null; }, 3000, 250);
     // The shell trigger needs MAIN ownership proof. A cold account can hydrate
     // after the first reply, so DOM readiness must refresh that proof as well.
-    const readyTrigger = () => wait(async () => { await read(); return trigger(); }, 15000);
+    // React can attach the picker owner without mutating the DOM. Keep asking MAIN
+    // for fresh ownership proof while waiting, just as for the open picker state.
+    const readyTrigger = () => wait(async () => { await read(); return trigger(); }, 15000, 250);
     const key = (node, value) => { if (!node || !stillCurrent()) return false; node.focus(); node.dispatchEvent(new KeyboardEvent('keydown', { key: value, code: value, bubbles: true, cancelable: true })); return true; };
+    // The trigger can accept an open action before the native portal mounts.
+    // In a hidden Gecko tab those renders can be seconds apart. A second
+    // toggle would close the pending menu, not retry an ignored event.
+    const waitForOpen = async timeout => {
+      const observed = await wait(() => {
+        if (openPicker()) return 'open';
+        const node = trigger();
+        if (pickerTriggerExpanded(node)) { pendingTrigger = node; return 'pending'; }
+        return null;
+      }, timeout);
+      if (observed !== 'pending') return observed;
+      return await wait(openPicker, 6000, 250) ? 'open' : 'refused';
+    };
     return {
       state,
       openingRefusal: () => openingRefusal,
-      async open() {
+      async open(acceptClosedState = () => false) {
         openingRefusal = null;
         if (!stillCurrent()) return null;
         // Native Presence waits for the menu's exit animation. Chrome can suspend
@@ -3641,10 +3659,16 @@ var CLF_DOM = (() => {
           progress('open');
           const button = await readyTrigger();
           const beforeEnter = await read();
+          if (!stillCurrent()) return null;
+          // A cold page may have exposed the requested pair while waiting for
+          // native ownership. Avoid opening a focus trap merely to prove it.
+          if (!document.querySelector(PICKER) && !pickerTriggerExpanded() && beforeEnter && acceptClosedState(beforeEnter)) return beforeEnter;
           const selectedBefore = beforeEnter?.choices.find(choice => choice.bucket === beforeEnter.currentBucket);
           const nativeBefore = button?.getAttribute('data-selected-reasoning-effort');
-          if (!key(button, 'Enter')) return null;
-          if (!await wait(openPicker, 1500)) {
+          if (!openPicker() && !pickerTriggerExpanded() && !key(button, 'Enter')) return null;
+          const first = await waitForOpen(1500);
+          if (first === 'refused') return null;
+          if (!first) {
             if (!stillCurrent()) return null;
             // A cold or background button may remount during hydration or ignore synthetic Enter
             // without window focus; re-acquire the trigger and fall back once before failing.
@@ -3661,8 +3685,10 @@ var CLF_DOM = (() => {
               openingRefusal = 'changed'; return null;
             }
             if (!openPicker()) {
-              const reopened = retryButton !== button && key(retryButton, 'Enter') && await wait(openPicker, 1000);
+              const reopened = pickerTriggerExpanded() ? await waitForOpen(1000)
+                : retryButton !== button && key(retryButton, 'Enter') && await waitForOpen(1000);
               if (!stillCurrent()) return null;
+              if (reopened === 'refused') return null;
               if (!reopened && !openPicker()) {
                 // A second Enter on a remounted trigger can change the selected
                 // effort without opening a portal, just like the first Enter.
@@ -3675,8 +3701,11 @@ var CLF_DOM = (() => {
                 if (retryChanged || nativeBefore !== retryButton.getAttribute('data-selected-reasoning-effort')) {
                   openingRefusal = 'changed'; return null;
                 }
-                retryButton.click();
-                if (!await wait(openPicker, 1500)) return null;
+                if (!openPicker() && !pickerTriggerExpanded()) {
+                  if (trigger() !== retryButton) return null;
+                  retryButton.click();
+                }
+                if (await waitForOpen(1500) !== 'open') return null;
               }
             }
           }
@@ -3687,13 +3716,20 @@ var CLF_DOM = (() => {
         try {
         if (!stillCurrent()) return false;
         const panel = picker();
-        if (!panel) return true;
-        const dialog = panel.closest('[role="dialog"]'), active = document.activeElement;
-        if (!shown(panel) && !shown(dialog)) return true;
+        const dialog = panel?.closest('[role="dialog"]'), active = document.activeElement;
+        if (!shown(panel) && !shown(dialog)) {
+          const node = trigger();
+          if (!pickerTriggerExpanded(node)) return true;
+          // A timed-out opening still owns its pending trigger. Cancel it
+          // through native Escape; never toggle or touch a replacement node.
+          if (node !== pendingTrigger || !key(node, 'Escape')) return false;
+          return Boolean(await wait(() => node.isConnected && trigger() === node &&
+            !pickerTriggerExpanded(node) && !shown(picker()), 3000, 250));
+        }
         // Escape belongs inside the picker focus trap, not to its outside trigger.
         // A dispatched key is only an attempt: native unmount/animation owns closure.
         if (!key(panel.contains(active) || dialog?.contains(active) ? active : panel, 'Escape')) return false;
-        const closed = Boolean(await wait(() => !shown(picker()) && (!dialog?.isConnected || !shown(dialog))));
+        const closed = Boolean(await wait(() => !shown(picker()) && (!dialog?.isConnected || !shown(dialog)) && !pickerTriggerExpanded()));
         // Rebind passive selection proof to the closed trigger, not the removed
         // menu node. Reading metadata never reopens or changes the picker.
         if (closed && stillCurrent()) await read();
@@ -3983,6 +4019,9 @@ var CLF_DOM = (() => {
     const choose = async () => {
       if (!model && !effort) return true;
       let nativeOwned = nativeReasoningOwned();
+      const matchesRequested = choice => choice?.available && (!model || choice.id === model || choice.familyId === model) &&
+        (!effort || choice.effort === effort);
+      const confirmsRequested = choice => matchesRequested(choice) && nativeReasoningMatches(choice.effort, nativeOwned);
       // The page's own picker state, read without opening anything. A worker tab opens with its model
       // in the address and ChatGPT applies it; opening the picker only to prove that left its closing
       // animation unfinished in a hidden, throttled tab, its focus scope hid the composer, and every
@@ -3992,13 +4031,13 @@ var CLF_DOM = (() => {
         const now = passive?.choices.find(choice => choice.bucket === passive.currentBucket);
         nativeOwned = nativeOwned || nativeReasoningOwned();
         if (!stillCurrent()) return selectionFailed('the chat changed meanwhile', 'owner-lost');
-        if (now?.available && (!model || now.id === model || now.familyId === model) &&
-            (!effort || now.effort === effort) && nativeReasoningMatches(now.effort, nativeOwned)) {
+        if (!document.querySelector(PICKER) && !pickerTriggerExpanded() && confirmsRequested(now)) {
           trace.resolved = pair(now); trace.selected = pair(now); return stillCurrent();
         }
       }
       phase('open');
-      const ui = modelPickerAccess(stillCurrent, state => { observe(state); nativeOwned = nativeOwned || nativeReasoningOwned(); }, phase), original = await ui.open();
+      const ui = modelPickerAccess(stillCurrent, state => { observe(state); nativeOwned = nativeOwned || nativeReasoningOwned(); }, phase);
+      const original = await ui.open(state => confirmsRequested(state.choices.find(choice => choice.bucket === state.currentBucket)));
       if (!original) {
         // A native Enter on the trigger can move the effort without mounting the menu, and the
         // guard rightly refuses a second Enter after that. When the move landed exactly on what was
@@ -4008,8 +4047,7 @@ var CLF_DOM = (() => {
           const passive = await readPickerState(); observe(passive);
           const now = passive?.choices.find(choice => choice.bucket === passive.currentBucket);
           nativeOwned = nativeOwned || nativeReasoningOwned();
-          if (stillCurrent() && now?.available && (!model || now.id === model || now.familyId === model) &&
-              (!effort || now.effort === effort) && nativeReasoningMatches(now.effort, nativeOwned)) {
+          if (stillCurrent() && confirmsRequested(now)) {
             trace.resolved = pair(now); trace.selected = pair(now);
             phase('close'); const closed = trace.closed = await ui.close();
             if (!closed) return selectionFailed('the picker did not close', 'close-failed');
@@ -4026,8 +4064,7 @@ var CLF_DOM = (() => {
       // versions can reset it or fail unnecessarily. Captions and denied choices
       // do not qualify, and native closure still has to succeed.
       const current = original.choices.find(choice => choice.bucket === original.currentBucket);
-      if (current?.available && (current.id === model || current.familyId === model) &&
-          (!effort || current.effort === effort)) {
+      if (matchesRequested(current)) {
         trace.resolved = pair(current); trace.selected = pair(current);
         phase('close'); const closed = trace.closed = await ui.close();
         if (!closed) return selectionFailed('the picker did not close', 'close-failed');

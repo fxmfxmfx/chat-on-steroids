@@ -160,10 +160,10 @@ it('does not adopt a conversation or personal page carrying a catalog-looking qu
 });
 
 type GTab = Tab & { groupId?: number; index?: number; incognito?: boolean; active?: boolean; lastAccessed?: number };
-type Win = { id: number; type?: string; incognito?: boolean };
+type Win = { id: number; type?: string; incognito?: boolean; state?: string; focused?: boolean };
 type Group = { id: number; windowId: number; title?: string; collapsed?: boolean; color?: string };
 function groupHarness(options: { tabs?: GTab[]; windows?: Win[]; lastFocused?: number | null; groups?: Group[];
-  session?: Record<string, unknown>; local?: Record<string, unknown>; noGroupsApi?: boolean; placement?: string } = {}) {
+  session?: Record<string, unknown>; local?: Record<string, unknown>; noGroupsApi?: boolean; placement?: string; gecko?: boolean } = {}) {
   const tabs = new Map((options.tabs ?? []).map(tab => [tab.id, { groupId: -1, ...tab }]));
   const windows = new Map((options.windows ?? [{ id: 1 }]).map(window => [window.id, { type: 'normal', ...window }]));
   const groups = new Map((options.groups ?? []).map(group => [group.id, { title: '', collapsed: false, color: 'grey', ...group }]));
@@ -208,7 +208,11 @@ function groupHarness(options: { tabs?: GTab[]; windows?: Win[]; lastFocused?: n
   const move = vi.fn(async (id: number, o: { windowId: number }) => {
     Object.assign(tabs.get(id)!, { windowId: o.windowId, groupId: -1 }); return { ...tabs.get(id)! };
   });
-  const update = vi.fn(async (id: number, props: object) => ({ ...tabs.get(id)!, ...props }));
+  const update = vi.fn(async (id: number, props: { active?: boolean }) => {
+    const tab = tabs.get(id)!;
+    if (props.active) for (const other of tabs.values()) if (other.windowId === tab.windowId) other.active = false;
+    Object.assign(tab, props); return { ...tab };
+  });
   const windowCreate = vi.fn(async (o: { url?: string; tabId?: number }) => {
     if (o.tabId !== undefined && !tabs.has(o.tabId)) throw new Error(`No tab with id: ${o.tabId}.`);
     const id = next++; windows.set(id, { id, type: 'normal' });
@@ -218,7 +222,9 @@ function groupHarness(options: { tabs?: GTab[]; windows?: Win[]; lastFocused?: n
     }
     return { id, tabs: [await create({ url: o.url!, windowId: id })] };
   });
-  const windowUpdate = vi.fn(async (id: number) => ({ id }));
+  const windowUpdate = vi.fn(async (id: number, patch: Partial<Win>) => {
+    Object.assign(windows.get(id)!, patch); return { ...windows.get(id)! };
+  });
   const lastFocused = vi.fn(async () => {
     const id = options.lastFocused === undefined ? [...windows.keys()][0] : options.lastFocused;
     if (id === null || id === undefined || !windows.has(id)) throw new Error('No last-focused window');
@@ -231,6 +237,7 @@ function groupHarness(options: { tabs?: GTab[]; windows?: Win[]; lastFocused?: n
     remove: async (key: string) => { delete store[key]; }
   });
   const chrome: Record<string, unknown> = {
+    runtime: options.gecko ? { getBrowserInfo: async () => ({ name: 'Firefox' }) } : {},
     storage: { session: area(session), local: area(local) },
     tabs: { query, create, move, get, update, ...(options.noGroupsApi ? {} : { group }) },
     windows: { create: windowCreate, update: windowUpdate, getLastFocused: lastFocused, getAll,
@@ -240,18 +247,79 @@ function groupHarness(options: { tabs?: GTab[]; windows?: Win[]; lastFocused?: n
       } }
   };
   if (!options.noGroupsApi) chrome.tabGroups = { get: groupGet, update: groupUpdate, query: groupQuery };
-  const api = vm.runInNewContext(`${code}\n({ createChatTab, reconcileBackgroundWindow, setBackgroundPlacement })`, {
+  const api = vm.runInNewContext(`${code}\n({ createChatTab, reconcileBackgroundWindow, setBackgroundPlacement, acquireGeckoOpening, reconcileGeckoOpening })`, {
     URL, URLSearchParams, Promise, isChatGptUrl: (value: string) => /^https:\/\/(chatgpt\.com|chat\.openai\.com)\//.test(value),
     cleanConversationId: (value: unknown) => typeof value === 'string' ? value : null,
     conversationForTab: (tab: Tab) => new URL(tab.url).pathname.match(/^\/c\/(.+)$/)?.[1] ?? null,
     chrome
   }) as { createChatTab(url: string, background: boolean, active?: boolean): Promise<GTab>;
-    reconcileBackgroundWindow(policy: object): Promise<boolean>; setBackgroundPlacement(value: unknown): boolean };
+    reconcileBackgroundWindow(policy: object): Promise<boolean>; setBackgroundPlacement(value: unknown): boolean;
+    acquireGeckoOpening(id: string, tab: GTab, current: (tab: GTab) => boolean): Promise<{ id: string; tab: number } | null>;
+    reconcileGeckoOpening(active: string[]): Promise<{ id: string; tab: number } | null> };
   api.setBackgroundPlacement(options.placement ?? 'group');
   return { ...api, tabs, windows, groups, session, local, create, group, groupGet, groupUpdate, groupQuery, query, get, move, update,
     windowCreate, windowUpdate, lastFocused, getAll };
 }
 const TITLE = 'Chat On Steroids';
+
+const openingId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+const anotherOpening = 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff';
+function geckoOpeningFixture() {
+  const app = groupHarness({ gecko: true, placement: 'window', session: { chatBackgroundWindow: 5 },
+    windows: [{ id: 1, focused: true, state: 'normal' }, { id: 5, focused: false, state: 'minimized' }],
+    tabs: [{ id: 1, windowId: 1, url: 'https://example.com/', active: true },
+      { id: 2, windowId: 5, url: 'https://chatgpt.com/c/old', active: true },
+      { id: 3, windowId: 5, url: 'https://chatgpt.com/?cos-input=' + openingId, active: false },
+      { id: 4, windowId: 5, url: 'https://chatgpt.com/?cos-input=' + anotherOpening, active: false }] });
+  const owns = (tab: GTab) => new URL(tab.url).searchParams.get('cos-input') === openingId;
+  return { ...app, owns };
+}
+it('renders one exact Gecko opening in the owned window until its input retires', async () => {
+  const app = geckoOpeningFixture();
+  expect(await app.acquireGeckoOpening(openingId, app.tabs.get(3)!, app.owns)).toMatchObject({ id: openingId, tab: 3 });
+  expect(app.update).toHaveBeenCalledExactlyOnceWith(3, { active: true });
+  expect(app.windowUpdate).toHaveBeenCalledExactlyOnceWith(5, { state: 'normal', focused: false });
+  expect(app.tabs.get(1)?.active).toBe(true);
+  expect(await app.acquireGeckoOpening(anotherOpening, app.tabs.get(4)!, () => true)).toBeNull();
+  expect(await app.reconcileGeckoOpening([openingId, anotherOpening])).toMatchObject({ id: openingId });
+  expect(app.windowUpdate).toHaveBeenCalledTimes(1);
+  expect(await app.reconcileGeckoOpening([anotherOpening])).toBeNull();
+  expect(app.windowUpdate).toHaveBeenLastCalledWith(5, { state: 'minimized', focused: false });
+  expect(app.windows.get(1)?.focused).toBe(true);
+  expect(await app.acquireGeckoOpening(anotherOpening, app.tabs.get(4)!, () => true)).toMatchObject({ id: anotherOpening, tab: 4 });
+});
+it('accepts Gecko reporting its minimized window as focused', async () => {
+  const app = geckoOpeningFixture();
+  app.windows.get(5)!.focused = true;
+  expect(await app.acquireGeckoOpening(openingId, app.tabs.get(3)!, app.owns)).toMatchObject({ id: openingId });
+  expect(app.windowUpdate).toHaveBeenCalledWith(5, { state: 'normal', focused: false });
+  // Headless Gecko can retain the same focus indication after restoration.
+  app.windows.get(5)!.focused = true;
+  expect(await app.reconcileGeckoOpening([])).toBeNull();
+  expect(app.windowUpdate).toHaveBeenLastCalledWith(5, { state: 'minimized', focused: false });
+});
+it.each(['focused', 'pinned', 'foreign', 'changed'] as const)('never acquires a Gecko opening after %s ownership changes', async mode => {
+  const app = geckoOpeningFixture();
+  if (mode === 'focused') Object.assign(app.windows.get(5)!, { focused: true, state: 'normal' });
+  if (mode === 'pinned') app.tabs.get(3)!.pinned = true;
+  if (mode === 'foreign') app.tabs.get(3)!.windowId = 1;
+  if (mode === 'changed') app.tabs.get(3)!.url = 'https://chatgpt.com/c/different';
+  expect(await app.acquireGeckoOpening(openingId, app.tabs.get(3)!, app.owns)).toBeNull();
+  expect(app.windowUpdate).not.toHaveBeenCalled();
+  expect(app.update).not.toHaveBeenCalled();
+});
+it.each(['focused', 'selected', 'moved', 'pinned'] as const)('does not restore or reselect a Gecko window after the person %s', async mode => {
+  const app = geckoOpeningFixture();
+  await app.acquireGeckoOpening(openingId, app.tabs.get(3)!, app.owns);
+  if (mode === 'focused') app.windows.get(5)!.focused = true;
+  if (mode === 'selected') { app.tabs.get(3)!.active = false; app.tabs.get(2)!.active = true; }
+  if (mode === 'moved') app.tabs.get(3)!.windowId = 1;
+  if (mode === 'pinned') app.tabs.get(3)!.pinned = true;
+  await app.acquireGeckoOpening(openingId, app.tabs.get(3)!, app.owns);
+  await app.reconcileGeckoOpening([]);
+  expect(app.windowUpdate).toHaveBeenCalledTimes(1);
+  expect(app.update).toHaveBeenCalledTimes(1);
+});
 
 it('4.1 creates one collapsed titled group in the last-focused window for the first background tab', async () => {
   const app = groupHarness({ windows: [{ id: 1 }, { id: 2 }], lastFocused: 2,

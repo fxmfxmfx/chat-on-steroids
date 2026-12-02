@@ -3056,6 +3056,21 @@ document proof and races; `scripts/verify-active-tabs.mjs` verifies native backg
 pause/resume, same-document handoff and reload/release in isolated Chromium without observing the target
 through a debugger. This fixture is not signed-in ChatGPT or installed-runtime acceptance.
 
+Gecko has no debugger focus-emulation API. In background-window mode, an ordinary authored
+opening (including a native Project start) reserves one selected render surface in the app-owned
+window before native preparation or delivery. Restore a minimized owned window to normal without
+requesting OS focus; select only the elected tab there. Other fresh openings wait in the app outbox.
+The session record is restoration custody, not send authority: live input IDs and exact tab/route
+ownership still govern delivery. On retirement or disconnect, minimize only a window the lease
+restored and still owns, with its exact selected tab and unchanged route or accepted conversation
+receipt. A newly focused window, changed selection, pin or move defeats automatic restoration.
+Gecko may report a minimized window as focused (observed headless); that preexisting indication
+alone does not block its own restoration. Automatic follow/repair selection cannot displace the
+leased tab. Group placement, temporary planners and branch openings do not acquire this lease.
+`scripts/verify-gecko-chat-opening.mjs` exercises the real LibreWolf extension lifecycle, native
+frames, model selection, first-message receipt and restoration in an isolated profile with a
+synthetic provider/bridge; it does not prove signed-in ChatGPT or real desktop focus behavior.
+
 ### Direct background browser control
 
 Chrome 125+ grants the companion required `debugger`, `tabs` and HTTP(S) host access. The app
@@ -3464,9 +3479,15 @@ Picker access first waits for native hydration and prepares the owned Chat surfa
 the shared DOM adapter, including direct worker startup. A remembered Work surface must not
 be mistaken for unavailable Chat models and fail before prompt insertion. Startup failure
 reports tell the prime to resolve the cause before requesting a replacement worker.
-The existing readiness observer refreshes MAIN ownership proof as the account picker hydrates.
-A first empty snapshot must not leave an otherwise ready shell waiting for a stamp that only
-another snapshot can create. Cancellation and the same document/draft checks remain required.
+The readiness wait refreshes MAIN ownership proof on DOM changes and at a bounded polling interval,
+because the account picker's React metadata can hydrate without mutating the DOM. A first empty
+snapshot must not leave an otherwise ready shell waiting for a stamp that only another snapshot
+can create. If the requested pair is already confirmed once hydration finishes, selection can
+finish without opening the picker; discovery still opens it to inspect the catalog. Cancellation
+and the same document/draft checks remain required. Native aria-expanded can confirm an accepted
+opening before its portal mounts. Wait for that pending portal within a bounded observer; never
+toggle an accepted opening a second time. A stalled opening can be cancelled through Escape only
+on its exact still-owned trigger, and native closure must be observed before success.
 
 Discovery elects an existing visible composer. An explicitly authorized helper may transfer
 its still-empty document and opening authority to the first user input, rather than opening a

@@ -1227,6 +1227,7 @@ async function latchAppDisconnect() {
   token = null;
   disconnected = true;
   await renderingLeases(() => activeTabs?.revoke());
+  void reconcileGeckoOpening([]).catch(() => undefined);
   await persist();
 }
 
@@ -1552,8 +1553,10 @@ async function ackDesktopInput(id, owner, conversationId, messageId) {
     commandAckOutbox.push({ kind: 'input', id, owner, conversationId, messageId, queuedAt: Date.now() });
   }
   await persistLive();
+  await noteGeckoOpeningReceipt(id, owner, conversationId);
   scheduleRetry();
   const result = await drainCommandAcks(id);
+  wakeGeckoOpening(id);
   if (result.ok && result.data?.ok === false) return result;
   if (!result.ok && !commandAckOutbox.some(entry => entry.kind === 'input' && entry.id === id)) return result;
   // Custody, not a network response, is the page's completion boundary.
@@ -2013,6 +2016,109 @@ async function storedBackgroundWindow() {
   }
   catch { await forgetBackgroundWindow(); return null; }
 }
+// Gecko has no debugger focus-emulation API. Its minimized window throttles
+// the native picker's paint callbacks, even when the recorder itself is awake.
+// Only an elected opening may temporarily render in our own unfocused window.
+// Session storage keeps restoration custody across event-page suspension;
+// inputOpenings and the app's active IDs remain the delivery authority.
+const GECKO_OPENING_KEY = 'geckoOpeningWindow';
+function geckoOpeningSupported() {
+  return typeof chrome.runtime?.getBrowserInfo === 'function' &&
+    typeof chrome.windows?.get === 'function' && typeof chrome.tabs?.update === 'function';
+}
+async function geckoOpeningLease() {
+  if (!geckoOpeningSupported()) return null;
+  const lease = (await chrome.storage.session.get(GECKO_OPENING_KEY))[GECKO_OPENING_KEY];
+  return lease && typeof lease.id === 'string' && Number.isInteger(lease.tab) &&
+    Number.isInteger(lease.windowId) ? lease : null;
+}
+async function acquireGeckoOpening(id, tab, current) {
+  if (!geckoOpeningSupported() || groupsAvailable()) return null;
+  return inBackgroundWindow(async () => {
+    const prior = await geckoOpeningLease();
+    if (prior && prior.id !== id) return null;
+    if (prior?.tab === tab.id && prior.prepared) return prior; // Never fight a later user selection.
+    const window = await storedBackgroundWindow();
+    if (!window || (window.focused !== false && window.state !== 'minimized') || window.incognito || window.type !== 'normal' ||
+        !['minimized', 'normal'].includes(window.state) || (prior && prior.windowId !== window.id)) return null;
+    const tabs = await chrome.tabs.query({ windowId: window.id });
+    if (!tabs.length || tabs.some(candidate => candidate.windowId === window.id &&
+        !isChatGptUrl(candidate.pendingUrl || candidate.url || ''))) return null;
+    const latest = await chrome.tabs.get(tab.id);
+    if (latest.windowId !== window.id || latest.pinned || latest.incognito ||
+        !isChatGptUrl(latest.pendingUrl || latest.url || '') || !current(latest)) return null;
+    const lease = { id, tab: tab.id, windowId: window.id, url: latest.pendingUrl || latest.url,
+      restoreMinimized: prior?.restoreMinimized ?? window.state === 'minimized',
+      wasFocused: prior?.wasFocused ?? window.focused === true, prepared: false };
+    // Reserve cleanup before either native browser mutation.
+    await chrome.storage.session.set({ [GECKO_OPENING_KEY]: lease });
+    const stillOwned = async () => {
+      const currentWindow = await chrome.windows.get(window.id);
+      const currentTab = await chrome.tabs.get(tab.id);
+      return (currentWindow.focused === false || (lease.wasFocused && lease.restoreMinimized)) && currentTab.windowId === window.id &&
+        !currentTab.pinned && !currentTab.incognito && current(currentTab) ? { window: currentWindow, tab: currentTab } : null;
+    };
+    try {
+      const before = await stillOwned();
+      if (!before) return lease;
+      if (!before.tab.active) await chrome.tabs.update(tab.id, { active: true });
+      const selected = await stillOwned();
+      if (!selected?.tab.active) return lease;
+      if (selected.window.state === 'minimized') await chrome.windows.update(window.id, { state: 'normal', focused: false });
+      const ready = await stillOwned();
+      if (ready?.tab.active && ready.window.state === 'normal') {
+        lease.prepared = true;
+        await chrome.storage.session.set({ [GECKO_OPENING_KEY]: lease });
+      }
+    } catch { /* The same election can recheck an incomplete native transition. */ }
+    return lease;
+  }).catch(() => null);
+}
+async function reconcileGeckoOpening(activeIds) {
+  if (!geckoOpeningSupported() || !Array.isArray(activeIds)) return null;
+  return inBackgroundWindow(async () => {
+    const lease = await geckoOpeningLease();
+    if (!lease) return null;
+    const window = await storedBackgroundWindow();
+    const tab = await chrome.tabs.get(lease.tab).catch(() => null);
+    if (activeIds.includes(lease.id) && window?.id === lease.windowId && tab?.windowId === window.id && !tab.pinned) return lease;
+    const url = tab?.pendingUrl || tab?.url || '';
+    const sameOpening = (() => {
+      try {
+        const parsed = new URL(url);
+        const query = parsed.searchParams.get('cos-input'), fragment = new URLSearchParams(parsed.hash.slice(1)).get('cos-input');
+        return isChatGptUrl(url) && (url === lease.url ||
+          ((query || fragment) === lease.id && (!query || !fragment || query === fragment)) ||
+          (lease.conversationId && conversationFromUrl(url) === lease.conversationId));
+      } catch { return false; }
+    })();
+    // Restore only the window we actually unminimized, and only while its
+    // selection remains ours. User focus, a move, pin or foreign route wins.
+    if (lease.restoreMinimized && window?.id === lease.windowId && window.state === 'normal' &&
+        (window.focused === false || lease.wasFocused === true) && tab?.windowId === window.id && tab.active && !tab.pinned &&
+        !tab.incognito && sameOpening) {
+      try { await chrome.windows.update(window.id, { state: 'minimized', focused: false }); }
+      catch { return lease; } // Retain restoration custody for the next status.
+    }
+    await chrome.storage.session.remove(GECKO_OPENING_KEY);
+    return null;
+  }).catch(() => null);
+}
+async function noteGeckoOpeningReceipt(id, owner, conversationId) {
+  if (!geckoOpeningSupported()) return;
+  await inBackgroundWindow(async () => {
+    const lease = await geckoOpeningLease();
+    if (lease?.id !== id || !owner.startsWith(`${lease.tab}:`) || !cleanConversationId(conversationId)) return;
+    const tab = await chrome.tabs.get(lease.tab);
+    if (tab.windowId !== lease.windowId || conversationFromUrl(tab.url) !== conversationId) return;
+    await chrome.storage.session.set({ [GECKO_OPENING_KEY]: { ...lease, conversationId } });
+  }).catch(() => undefined);
+}
+function wakeGeckoOpening(id) {
+  if (geckoOpeningSupported()) void geckoOpeningLease().then(lease => {
+    if (lease?.id === id) return maintain(true);
+  }).catch(() => undefined);
+}
 /**
  * The app's tab group in tab-group mode (#128). Like the window, its id is kept in session storage
  * and mirrored to local storage, because every self-update reloads this worker. A mirrored id is
@@ -2211,7 +2317,8 @@ async function createChatTab(url, background = false, active = !background) {
     }
     const existing = await storedBackgroundWindow();
     if (existing) {
-      return chrome.tabs.create({ url, windowId: existing.id, active });
+      const lease = active ? await geckoOpeningLease().catch(() => null) : null;
+      return chrome.tabs.create({ url, windowId: existing.id, active: active && lease?.windowId !== existing.id });
     }
     // Chrome forbids geometry together with minimized state. Establish a small,
     // unfocused restore size first, then minimize only this newly owned window.
@@ -2391,6 +2498,8 @@ async function deliverDesktopInputs(inputs, background, reusableConversations = 
   // A reload into a new build is under way: no tab is elected or message started now; the app offers
   // them again to the reloaded extension (and refuses claims meanwhile).
   if (extensionReloadPending) return;
+  const geckoMode = background && geckoOpeningSupported() && !groupsAvailable() && Array.isArray(activeIds);
+  let geckoLease = await reconcileGeckoOpening(geckoMode ? activeIds : Array.isArray(activeIds) ? [] : undefined);
   // Only the app's complete outbox projection retires spent opening authority.
   if (Array.isArray(activeIds)) {
     const active = new Set(activeIds);
@@ -2430,6 +2539,16 @@ async function deliverDesktopInputs(inputs, background, reusableConversations = 
   for (const input of inputs.slice(0, 50)) {
     if (!input || !/^[a-f0-9-]{36}$/i.test(input.id)) continue;
     const target = cleanConversationId(input.conversationId);
+    // One selected render surface per owned Gecko window. Other authored
+    // openings stay in the app outbox, with no tab creation or claim yet.
+    const geckoFresh = geckoMode && !target && !input.lifetime && !input.branch && !input.close;
+    if (geckoFresh && geckoLease && geckoLease.id !== input.id) continue;
+    const renderOpening = async (tab, current = latest => matchesInput(input, latest)) => {
+      if (!geckoFresh) return;
+      const election = elections[input.id];
+      geckoLease = await acquireGeckoOpening(input.id, tab, latest =>
+        token && !disconnected && elections[input.id] === election && election?.tab === latest.id && current(latest)) || geckoLease;
+    };
     const marker = `cos-input=${encodeURIComponent(input.id)}`;
     const candidates = tabs.filter(tab => matchesInput(input, tab));
     let tab = candidates.sort((a, b) => a.id - b.id)[0];
@@ -2555,7 +2674,9 @@ async function deliverDesktopInputs(inputs, background, reusableConversations = 
         : `https://chatgpt.com/?${input.lifetime === 'temporary-planner' ? 'temporary-chat=true&' : ''}${marker}#${marker}`;
       if (!target && !project && !branchInput && input.lifetime !== 'temporary-planner') {
         const reusable = new Set(reusableConversations);
+        const geckoWindow = geckoFresh ? await storedBackgroundWindow() : null;
         const choices = tabs.filter(candidate => !candidate.pinned && !candidate.pendingUrl && modelCatalogTarget?.tab !== candidate.id &&
+          (!geckoFresh || candidate.windowId === geckoWindow?.id) &&
           (recoveredReuse ? candidate.id === recoveredReuse.tab :
             (!conversationForTab(candidate) || reusable.has(conversationForTab(candidate)))))
           .sort((a, b) => Number(!!conversationForTab(a)) - Number(!!conversationForTab(b)) || a.id - b.id);
@@ -2571,6 +2692,7 @@ async function deliverDesktopInputs(inputs, background, reusableConversations = 
           const borrowed = conversationForTab(candidate);
           if (borrowed) tabReuses[String(candidate.id)] = { documentId: source.documentId, conversationId: borrowed, at: Date.now() };
           await elect(input.id, { ...source, url: current.url, stage: 'preparing' });
+          await renderOpening(candidate, latest => ownsDocument(source) && !latest.pendingUrl && latest.url === current.url);
           const leased = await chrome.tabs.get(candidate.id).catch(() => null);
           if (!ownsDocument(source) || !leased || leased.pinned || leased.pendingUrl || leased.url !== current.url || !token || disconnected) break;
           const owner = (await chrome.storage.session.get('modelCatalogOwner')).modelCatalogOwner;
@@ -2589,6 +2711,7 @@ async function deliverDesktopInputs(inputs, background, reusableConversations = 
             tab = await createChatTab(url, background);
             await protectCreatedTab(tab);
             await elect(input.id, { tab: tab.id, stage: 'ready', fallbackUsed: true });
+            await renderOpening(tab);
             tabs.push(tab);
             // A failed New Chat transition can leave the borrowed managed page
             // empty. Its conversation ownership is gone, so ordinary pruning can
@@ -2616,9 +2739,11 @@ async function deliverDesktopInputs(inputs, background, reusableConversations = 
       tab = await createChatTab(url, background);
       await protectCreatedTab(tab);
       await elect(input.id, { tab: tab.id, stage: 'ready', conversationId: target, ...(project ? { project } : {}) });
+      await renderOpening(tab);
       tabs.push(tab);
       continue;
     }
+    await renderOpening(tab);
     offerDesktopInput(tab.id, { type: 'clf-desktop-input', id: input.id, conversationId: target,
       ...(!target && typeof input.project === 'string' && /^g-p-[0-9a-f]{32}$/.test(input.project) ? { project: input.project } : {}),
       ...(input.recovery ? { recovery: input.recovery } : {}),
@@ -3634,12 +3759,15 @@ async function followChat(raw) {
   if (backgroundPlacement === 'group') return;
   const conversationId = cleanConversationId(raw);
   if (!conversationId) return;
-  const window = await storedBackgroundWindow();
-  if (!Number.isInteger(window?.id)) return;
-  const tabs = await chrome.tabs.query({ url: CHATGPT_TAB_URLS, windowId: window.id });
-  const [tab] = tabs.filter(candidate => candidate.windowId === window.id && conversationForTab(candidate) === conversationId)
-    .sort((a, b) => a.id - b.id);
-  if (tab && !tab.active) await chrome.tabs.update(tab.id, { active: true });
+  return inBackgroundWindow(async () => {
+    const window = await storedBackgroundWindow();
+    if (!Number.isInteger(window?.id)) return;
+    if ((await geckoOpeningLease().catch(() => null))?.windowId === window.id) return;
+    const tabs = await chrome.tabs.query({ url: CHATGPT_TAB_URLS, windowId: window.id });
+    const [tab] = tabs.filter(candidate => candidate.windowId === window.id && conversationForTab(candidate) === conversationId)
+      .sort((a, b) => a.id - b.id);
+    if (tab && !tab.active) await chrome.tabs.update(tab.id, { active: true });
+  });
 }
 
 let extensionReloadPending = false;
@@ -4054,7 +4182,10 @@ async function performBrowserRepairs(repairs, policy) {
       // what they are looking at (#128); only the app's background window is ours to select in.
       if (target && focus && (backgroundPlacement !== 'group' ||
           target.windowId === (await storedBackgroundWindow().catch(() => null))?.id)) {
-        await chrome.tabs.update(target.id, { active: true });
+        await inBackgroundWindow(async () => {
+          const lease = await geckoOpeningLease().catch(() => null);
+          if (lease?.windowId !== target.windowId || lease.tab === target.id) await chrome.tabs.update(target.id, { active: true });
+        });
       }
       // The tab scan can yield while attribution recovers or a final/new question
       // retires an interrupted-response repair. Claim only at the action boundary.
@@ -4760,6 +4891,7 @@ const HANDLERS = {
     const result = await call(typeof message.partial === 'string' ? '/input/progress' : typeof message.response === 'string' ? '/input/answer' : message.fail === true ? '/input/fail' : message.ack === true ? '/input/ack' : '/input/claim', {
       method: 'POST', body: JSON.stringify({ id, owner, conversationId, selectionCatalog, selectionCatalogStatus, recoveryAction: ['stop', 'stopped'].includes(message.recoveryAction) ? message.recoveryAction : undefined, silenceBusyTurnId: typeof message.silenceBusyTurnId === 'string' ? message.silenceBusyTurnId : undefined, recoveryVeto: message.recoveryVeto === 'page-final' ? 'page-final' : undefined, requiresAuthorization: message.requiresAuthorization === true, authorize: message.authorize === true, partial: typeof message.partial === 'string' ? message.partial.slice(-8000) : undefined, messageId: typeof message.messageId === 'string' ? message.messageId : undefined, error: message.error, detail: typeof message.detail === 'string' && RELEASE_DETAIL.test(message.detail) ? message.detail : undefined, response: typeof message.response === 'string' ? message.response.slice(0, 16001) : undefined, project: typeof message.project === 'string' && /^g-p-[0-9a-f]{32}$/.test(message.project) ? message.project : undefined })
     });
+    if (message.fail === true && result.ok) wakeGeckoOpening(id);
     if (typeof message.response === 'string' && message.lifetime === 'temporary-planner' && result.ok && result.data?.ok === true && ownsDocument(source)) {
       // Acceptance retires this exact helper immediately. Fresh page proof still
       // protects generation, a user draft, pinning and document/navigation changes.
@@ -4924,6 +5056,7 @@ const HANDLERS = {
     // open tab — provisions a new token and the browser is connected again.
     disconnected = true;
     await renderingLeases(() => activeTabs?.revoke());
+    void reconcileGeckoOpening([]).catch(() => undefined);
     pairingError = null;
     await persist();
     return { ok: true };

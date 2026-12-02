@@ -1269,6 +1269,58 @@ function attachMockPickerPanel(doc: Document, f: ReturnType<typeof fixture>, fib
   return render;
 }
 
+it.each(['mount', 'stalled', 'cancelled'] as const)('does not toggle an accepted picker opening while its portal is %s', async mode => {
+  vi.useFakeTimers();
+  const f = fixture(), doc = page.window.document, trigger = doc.querySelector('button')!;
+  Object.defineProperty(doc, 'visibilityState', { configurable: true, value: 'hidden' });
+  trigger.setAttribute('aria-expanded', 'false');
+  const renderPanel = attachMockPickerPanel(doc, f, trigger);
+  let current = true;
+  const toggles = vi.fn(() => {
+    if (trigger.getAttribute('aria-expanded') === 'true') {
+      trigger.setAttribute('aria-expanded', 'false');
+      return;
+    }
+    trigger.setAttribute('aria-expanded', 'true');
+    if (mode === 'mount') page.window.setTimeout(() => {
+      if (trigger.getAttribute('aria-expanded') === 'true') renderPanel();
+    }, 2800);
+    if (mode === 'cancelled') page.window.setTimeout(() => { current = false; }, 500);
+  });
+  trigger.addEventListener('keydown', event => {
+    if (event.key === 'Enter') { event.stopImmediatePropagation(); toggles(); }
+  }, true);
+  trigger.addEventListener('click', toggles);
+  const escaped = vi.fn(() => trigger.setAttribute('aria-expanded', 'false'));
+  doc.addEventListener('keydown', event => { if (event.key === 'Escape') escaped(); });
+  const result = f.api.selectModelSettings('future-model', 'low', () => current);
+  await vi.runAllTimersAsync();
+  expect(await result).toBe(mode === 'mount');
+  expect(toggles).toHaveBeenCalledTimes(1);
+  expect(escaped).toHaveBeenCalledTimes(mode === 'cancelled' ? 0 : 1);
+  expect(trigger.getAttribute('aria-expanded')).toBe(mode === 'cancelled' ? 'true' : 'false');
+  expect(doc.querySelector('[data-testid="composer-intelligence-picker-content"]')).toBeNull();
+  expect(f.state.currentSelection.modelSlug).toBe(mode === 'mount' ? 'future-model' : 'gpt-5-6-thinking');
+});
+
+it('waits for an already opening picker before confirming the selected pair', async () => {
+  vi.useFakeTimers();
+  const f = fixture(), doc = page.window.document, trigger = doc.querySelector('button')!;
+  trigger.setAttribute('aria-expanded', 'true');
+  const renderPanel = attachMockPickerPanel(doc, f, trigger);
+  page.window.setTimeout(renderPanel, 2800);
+  const toggles = vi.fn();
+  trigger.addEventListener('keydown', event => { if (event.key === 'Enter') toggles(); });
+  trigger.addEventListener('click', toggles);
+  doc.addEventListener('keydown', event => { if (event.key === 'Escape') trigger.setAttribute('aria-expanded', 'false'); });
+  const result = f.api.selectModelSettings('gpt-5-6-thinking', 'high');
+  await vi.runAllTimersAsync();
+  expect(await result).toBe(true);
+  expect(toggles).not.toHaveBeenCalled();
+  expect(trigger.getAttribute('aria-expanded')).toBe('false');
+  expect(doc.querySelector('[data-testid="composer-intelligence-picker-content"]')).toBeNull();
+});
+
 it('falls back to clicking the trigger when synthetic Enter does not open the picker', async () => {
   vi.useFakeTimers();
   const f = fixture();
@@ -1436,6 +1488,69 @@ it('reads picker state once fiber metadata hydrates without an extra DOM mutatio
   const result = f.api.selectModelSettings('future-model', 'ultra');
   await vi.runAllTimersAsync();
   expect(await result).toBe(true);
+});
+
+it('waits for native picker ownership to hydrate in a hidden fresh chat without DOM mutations', async () => {
+  vi.useFakeTimers();
+  const f = fixture(), doc = page.window.document, trigger = doc.querySelector('button')!;
+  Object.defineProperty(doc, 'visibilityState', { configurable: true, value: 'hidden' });
+  trigger.removeAttribute('aria-haspopup');
+  trigger.setAttribute('data-codex-intelligence-trigger', '');
+  const owner = (trigger as any).__reactFiber$test;
+  delete (trigger as any).__reactFiber$test;
+  const opened = vi.fn();
+  trigger.addEventListener('keydown', opened);
+  const result = f.api.selectModelSettings('future-model', 'ultra');
+  await vi.advanceTimersByTimeAsync(300);
+  expect(opened).not.toHaveBeenCalled();
+  // React can attach its owner without changing any DOM attributes or children.
+  (trigger as any).__reactFiber$test = owner;
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(f.state.currentSelection).toMatchObject({ modelSlug: 'future-model', thinkingEffort: 'ultra' });
+  await vi.runAllTimersAsync();
+  expect(await result).toBe(true);
+  expect(opened).toHaveBeenCalledTimes(1);
+});
+
+it('confirms the requested selection after hidden fresh-chat hydration without opening the picker', async () => {
+  vi.useFakeTimers();
+  const f = fixture('', null), doc = page.window.document, trigger = doc.querySelector('button')!;
+  Object.defineProperty(doc, 'visibilityState', { configurable: true, value: 'hidden' });
+  trigger.removeAttribute('aria-haspopup');
+  trigger.setAttribute('data-codex-intelligence-trigger', '');
+  const owner = (trigger as any).__reactFiber$test;
+  delete (trigger as any).__reactFiber$test;
+  const opened = vi.fn();
+  trigger.addEventListener('keydown', opened);
+  trigger.addEventListener('click', opened);
+  const result = f.api.selectModelSettings('gpt-5-6-thinking', 'high');
+  await vi.advanceTimersByTimeAsync(300);
+  (trigger as any).__reactFiber$test = owner;
+  await vi.runAllTimersAsync();
+  expect(await result).toBe(true);
+  expect(opened).not.toHaveBeenCalled();
+  expect(doc.querySelector('[data-testid="composer-intelligence-picker-content"]')).toBeNull();
+});
+
+it('does not open a newly hydrated picker after the fresh-chat owner is lost', async () => {
+  vi.useFakeTimers();
+  const f = fixture(), trigger = page.window.document.querySelector('button')!;
+  trigger.removeAttribute('aria-haspopup');
+  trigger.setAttribute('data-codex-intelligence-trigger', '');
+  const owner = (trigger as any).__reactFiber$test;
+  delete (trigger as any).__reactFiber$test;
+  let current = true;
+  const opened = vi.fn();
+  trigger.addEventListener('keydown', opened);
+  trigger.addEventListener('click', opened);
+  const result = f.api.selectModelSettings('future-model', 'ultra', () => current);
+  await vi.advanceTimersByTimeAsync(300);
+  current = false;
+  (trigger as any).__reactFiber$test = owner;
+  await vi.runAllTimersAsync();
+  expect(await result).toBe(false);
+  expect(opened).not.toHaveBeenCalled();
+  expect(f.state.currentSelection).toMatchObject({ modelSlug: 'gpt-5-6-thinking', thinkingEffort: 'extended' });
 });
 
 it('skips the fallback click when cancelled during the remounted trigger wait', async () => {

@@ -179,8 +179,10 @@ export async function startTelegram(deps: TelegramAppDeps): Promise<void> {
     text: (source: TelegramText, values) => fill(deps.mainText(source), values),
     changed: () => { for (const listener of listeners) listener(); },
     sleep: (ms, signal) => new Promise((resolve, reject) => {
-      const timer = setTimeout(resolve, ms);
-      signal.addEventListener('abort', () => { clearTimeout(timer); reject(new Error('stopped')); }, { once: true });
+      if (signal.aborted) { reject(new Error('stopped')); return; }
+      const abort = () => { clearTimeout(timer); reject(new Error('stopped')); };
+      const timer = setTimeout(() => { signal.removeEventListener('abort', abort); resolve(); }, ms);
+      signal.addEventListener('abort', abort, { once: true });
     }),
     random: count => [...crypto.getRandomValues(new Uint8Array(count))]
   });

@@ -20,7 +20,7 @@ export interface MobileBackend {
   models(): ChatModelOption[];
   send(input: MobileSend, current: () => boolean, download: (file: MobileFile) => Promise<Uint8Array>): Promise<MobileResult>;
   plan(id: string): Promise<{ step: string; status: 'pending' | 'in_progress' | 'completed' }[]>;
-  progress(id: string): Promise<{ activity?: string; queued: number; issue?: boolean; model?: string; turnId?: string }>;
+  progress(id: string): Promise<{ activity?: string; queued: number; issue?: boolean; model?: string; turnId?: string; opening?: 'pending' | 'sent' | 'failed' | 'unknown' }>;
   partial(id: string): Promise<{ turnId: string; text: string } | null>;
   images(id: string): Promise<MobileAsset[]>;
   image(id: string, assetId: string): Promise<{ name: string; bytes: Uint8Array } | null>;
@@ -90,8 +90,9 @@ export async function submitMobile(deps: MobileSubmitDeps, input: MobileSend, cu
         attachments = [await deps.stage(input.file.name, bytes)];
       } catch { return 'file'; }
     }
+    if (input.opening && input.projectId && !await deps.project(input.projectId)) return 'project';
     const latest = await deps.session(input.sessionId);
-    if (input.opening ? !!latest : !latest?.conversationId || latest.origin?.kind === 'worker' || latest.origin?.kind === 'helper') return 'refused';
+    if (input.opening ? !!latest : !latest?.conversationId || latest.conversationId !== session?.conversationId || latest.origin?.kind === 'worker' || latest.origin?.kind === 'helper') return 'refused';
     if (!selectionAvailable(deps.models(), input.selection)) return 'model';
     if (!allowed()) return 'off';
     const mode = latest?.activeTurnId && (deps.followUpQueues() || !!input.selection || !!attachments) ? 'after-turn' : 'auto';

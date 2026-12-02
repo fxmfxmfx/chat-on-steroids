@@ -9,7 +9,7 @@ type Button = { text: string; callback_data: string } | { text: string; url: str
 export const MOBILE_PAGES = ['home', 'projects', 'models', 'plan', 'nav', 'answer', 'files'] as const;
 type Page = typeof MOBILE_PAGES[number];
 export type MobileAction = { kind: Page; page?: number } |
-  { kind: 'open'; sessionId: string } | { kind: 'new'; projectId: string | null } | { kind: 'efforts'; model: string } |
+  { kind: 'open'; sessionId: string } | { kind: 'abandon'; sessionId: string } | { kind: 'new'; projectId: string | null } | { kind: 'efforts'; model: string } |
   { kind: 'select'; selection: MobileSelection | null } | { kind: 'control'; action: ChatAction; turnId?: string } |
   { kind: 'image'; assetId: string } | { kind: 'export' };
 
@@ -39,15 +39,19 @@ export function createMobileMenu(deps: {
     chat && deps.details() ? safeLabel(chat.title) || t('Chat {0}', [row?.number ?? 0]) : t('Chat {0}', [row?.number ?? 0]);
   const url = (link: TelegramLink, thread: number) => 'https://t.me/' + link.botName.replace(/^@/, '') + '/' + thread;
 
-  async function render(link: TelegramLink, thread: number | undefined, text: string, keyboard: Button[][], edit?: number, requireDetails = deps.details()) {
+  async function render(link: TelegramLink, thread: number | undefined, text: string, keyboard: Button[][], edit?: number, requireDetails = deps.details()): Promise<(TelegramReply & { edited?: boolean }) | null> {
     const guard = () => deps.link() === link && deps.topics.enabled() &&
       (thread === undefined || !!deps.topics.binding(thread)) && (!requireDetails || deps.details());
     if (!guard()) return null;
     const markup = { inline_keyboard: keyboard.filter(row => row.length) };
     if (edit !== undefined) {
       const result = await deps.api('editMessageText', { chat_id: link.chatId, message_id: edit, text: mobileText(text), reply_markup: markup }, guard).catch(() => null);
-      if (result?.ok || result?.error_code === 400 && /not modified/i.test(result.description ?? '')) return result;
-      if (!result || result.error_code !== 400) return result;
+      if (result?.ok || result?.error_code === 400 && /not modified/i.test(result.description ?? '')) return { ...result, edited: true };
+      const session = thread === undefined ? undefined : deps.topics.session(thread);
+      if (session && thread !== undefined && result && !result.ok) void deps.topics.forgetMissing(session, thread, result, link).catch(() => false);
+      // A refused edit is not always a missing panel (e.g. invalid markup). Never send
+      // a replacement after an ambiguous error, or merely because of flood control.
+      if (!result || result.error_code !== 400 || !/message to edit not found|message can.t be edited|message_id_invalid/i.test(result.description ?? '')) return result;
     }
     return deps.reply(link.chatId, text, { ...(thread === undefined ? {} : { message_thread_id: thread }), reply_markup: markup, disable_notification: true }, guard);
   }
@@ -79,10 +83,12 @@ export function createMobileMenu(deps: {
     const lines = [chat ? name : t('New chat'), state + (chat?.automation ? ' · ' + chat.automation : ''),
       ...(progress.queued ? [t('Queued messages: {0}', [progress.queued])] : []),
       ...(progress.issue ? [t('Delivery needs attention. Check the chat in CoS.')] : []),
+      ...(!chat && row.draft?.submitted && (progress.opening === 'unknown' || progress.opening === 'failed' || progress.opening === undefined && (row.lastResult === 'claimed' || row.lastResult === 'failed') && !progress.queued)
+        ? [t('Message admission is uncertain. Check CoS before resending.')] : []),
       ...(deps.details() && progress.activity ? [safeLabel(progress.activity)] : []),
       ...(progress.model ? [t('Current model: {0}', [safeLabel(progress.model)])] : []),
       t('Next message: {0}', [row.selection ? safeLabel(deps.backend.models().find(m => m.id === row.selection!.model)?.label ?? row.selection.model) + ' · ' + t(EFFORT_NAMES[row.selection.reasoningEffort]) : t('Automatic')]),
-      '', t('Write a task or attach a file in this topic.')];
+      '', !chat && row.draft?.submitted ? t('Chat is opening. Refresh its status before sending more.') : t('Write a task or attach a file in this topic.')];
     const controls: Button[] = [];
     if (chat && (chat.working || chat.held) && progress.turnId) controls.push(button(t('Stop'), { kind: 'control', action: 'stop', turnId: progress.turnId }, thread));
     if (chat?.automation) controls.push(button(t('Pause'), { kind: 'control', action: 'pause' }, thread));
@@ -94,11 +100,16 @@ export function createMobileMenu(deps: {
     ];
     const sent = await render(link, thread, lines.join('\n'), keyboard, edit, detailed);
     if (!sent?.ok && !(sent?.error_code === 400 && /not modified/i.test(sent.description ?? ''))) return;
-    const message = (sent?.result as { message_id?: number } | undefined)?.message_id ?? edit;
+    const message = (sent?.result as { message_id?: number } | undefined)?.message_id ?? (sent.edited ? edit : undefined);
     if (message === undefined || !Number.isSafeInteger(message) || message <= 0 || deps.link() !== link) return;
-    if (pin && message !== row.panelId) {
-      const pinned = await deps.api('pinChatMessage', { chat_id: link.chatId, message_id: message, disable_notification: true }).catch(() => null);
-      if (!pinned?.ok) return;
+    if (pin) {
+      // Retain a successfully sent panel even if pinning fails. A later explicit
+      // refresh edits and re-pins that same message, instead of sending duplicates.
+      const current = () => deps.link() === link && deps.topics.binding(thread)?.sessionId === row.sessionId;
+      if (current()) {
+        const pinned = await deps.api('pinChatMessage', { chat_id: link.chatId, message_id: message, disable_notification: true }, current).catch(() => null);
+        if (pinned && !pinned.ok) void deps.topics.forgetMissing(row.sessionId, thread, pinned, link).catch(() => false);
+      }
     }
     return message;
   }
@@ -113,25 +124,44 @@ export function createMobileMenu(deps: {
     const current = () => deps.link() === link && deps.topics.enabled() && (thread === undefined || deps.topics.binding(thread)?.sessionId === row?.sessionId);
     if (action.kind === 'home') {
       if (thread !== undefined) {
-        const message = await home(thread, edit, edit === undefined);
-        if (message !== undefined && edit === undefined && current()) await deps.topics.recordPanel(thread, message);
+        const pin = edit === undefined || edit === row?.panelId || row?.panelId === undefined;
+        const message = await home(thread, edit, pin);
+        if (message !== undefined && pin && current()) await deps.topics.recordPanel(thread, message);
       }
       else await handle({ kind: 'nav' }, thread, edit);
     } else if (action.kind === 'nav') {
       const items = chats.filter(c => c.own !== false && c.available !== false);
       const pending = deps.topics.pending().filter(r => !items.some(c => c.sessionId === r.sessionId));
-      const rows = [...items.map((c, i) => ({ thread: deps.topics.thread(c.sessionId), sessionId: c.sessionId, label: (c.approval ? '🟡 ' : c.working ? '🟢 ' : c.paused ? '⏸ ' : '⚪ ') + (deps.topics.thread(c.sessionId) !== undefined ? title(c, deps.topics.binding(deps.topics.thread(c.sessionId)!)) : deps.details() ? safeLabel(c.title) : t('Chat {0}', [i + 1])) })),
-        ...pending.map(r => ({ thread: r.thread!, sessionId: r.sessionId, label: t('New chat') + ' · ' + r.number }))];
+      const rows = [...items.map((c, i) => ({ sessionId: c.sessionId, label: (c.approval ? '🟡 ' : c.working ? '🟢 ' : c.paused ? '⏸ ' : '⚪ ') + (deps.topics.thread(c.sessionId) !== undefined ? title(c, deps.topics.binding(deps.topics.thread(c.sessionId)!)) : deps.details() ? safeLabel(c.title) : t('Chat {0}', [i + 1])) })),
+        ...pending.map(r => ({ sessionId: r.sessionId, label: (r.thread === null ? '⚠ ' : '') + t('New chat') + ' · ' + r.number }))];
       const p = pagination(action.page ?? 0, rows.length, 'nav', thread);
-      await show(t('Chats'), [...p.slice(rows).map(r => [r.thread === undefined ? button(r.label, { kind: 'open', sessionId: r.sessionId }, thread) : { text: r.label, url: url(link, r.thread) }]), p.controls,
+      // The sidebar is the direct navigation path. Selecting a chat here checks the
+      // topic and repairs its panel before issuing a link, including after deletion.
+      await show(t('Chats'), [...p.slice(rows).map(r => [button(r.label, { kind: 'open', sessionId: r.sessionId }, thread)]), p.controls,
         [stable('New chat', 'projects'), ...(thread !== undefined ? [back] : [])]]);
     } else if (action.kind === 'open') {
       const target = chats.find(c => c.sessionId === action.sessionId && c.own !== false && c.available !== false);
-      if (!target || !current()) return false;
-      const native = await deps.topics.ensure(target);
+      const draft = deps.topics.pending().find(r => r.sessionId === action.sessionId);
+      if ((!target && !draft) || !current()) return false;
+      const project = !target && draft?.draft?.projectId && deps.details()
+        ? (await deps.backend.projects()).find(p => p.id === draft.draft!.projectId) : undefined;
       if (!current()) return true;
-      if (native === undefined) { await show(t('Could not create a topic. Check CoS before trying again.'), [[back]]); return true; }
-      await show(title(target, deps.topics.binding(native)), [[{ text: t('Open topic'), url: url(link, native) }], [back]]);
+      const native = target ? await deps.topics.ensure(target, true) :
+        await deps.topics.recoverDraft(action.sessionId, t('New chat') + (project && deps.details() ? ' · ' + project.name : ''));
+      if (!current()) return true;
+      if (native === undefined) {
+        const latest = deps.topics.pending().find(r => r.sessionId === action.sessionId);
+        const discardable = !target && latest && !latest.draft?.submitted && latest.thread === null;
+        await show(discardable ? t('Topic creation is uncertain. Discarding the draft will not delete a Telegram topic.') : t('Could not create a topic. Check CoS before trying again.'),
+          [...(discardable ? [[button(t('Discard unused draft'), { kind: 'abandon', sessionId: action.sessionId }, thread)]] : []), [back]]);
+        return true;
+      }
+      const panel = await home(native, undefined, true);
+      if (panel !== undefined && current()) await deps.topics.recordPanel(native, panel);
+      if (current()) await show(target ? title(target, deps.topics.binding(native)) : t('New chat'), [[{ text: t('Open topic'), url: url(link, native) }], [back]]);
+    } else if (action.kind === 'abandon') {
+      if (!current() || chats.some(c => c.sessionId === action.sessionId) || !await deps.topics.abandonDraft(action.sessionId)) return false;
+      if (current()) await handle({ kind: 'nav' }, thread, edit);
     } else if (action.kind === 'projects') {
       if (!deps.backend.allowed()) { await show(t('Sending messages to chats from Telegram is off. Turn it on in Chat On Steroids: Settings → Phone notifications → Telegram.'), [[back]]); return true; }
       const projects = deps.details() ? await deps.backend.projects() : [];

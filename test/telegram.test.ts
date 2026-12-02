@@ -28,7 +28,7 @@ function fakeTelegram(options: { token?: string | null; link?: TelegramLink | nu
   let messageId = 1000, threadId = 2000;
   let polls = 0;
   const now = options.now ?? (() => Date.now());
-  const replies: Record<string, (params: Record<string, any>) => TelegramReply> = {
+  const replies: Record<string, (params: Record<string, any>) => TelegramReply | Promise<TelegramReply>> = {
     getMe: () => ({ ok: true, result: { username: 'cos_test_bot', is_bot: true } }),
     sendMessage: () => ({ ok: true, result: { message_id: ++messageId } }),
     answerCallbackQuery: () => ({ ok: true }),
@@ -565,7 +565,7 @@ describe('native private chat topics', () => {
     t.bot.start();
     t.queue(t.message(ME, '/topics'));
     await t.settled();
-    expect(t.sent('setMySettings')).toEqual([{ has_topics_enabled: true, has_topic_sidebar: true }]);
+    expect(t.sent('setMySettings')).toEqual([{ has_topics_enabled: true, has_topic_sidebar: true, callback_query_mode: 'default' }]);
     expect(t.sent('createForumTopic')).toEqual([{ chat_id: ME, name: '🟢 Chat 1' }, { chat_id: ME, name: '🟢 Chat 2' }]);
     t.queue(t.message(ME, 'Do the tests', { message_thread_id: 2001 }), t.message(ME, '/stop', { message_thread_id: 2002 }),
       t.message(ME, '/stop', { message_thread_id: 9999 }), t.message(STRANGER, 'bad', { message_thread_id: 2001 }));
@@ -910,6 +910,204 @@ describe('mobile native-topic workflow', () => {
     await press(t, button(t, 'Export answer (.txt)'), 2002);
     expect(t.upload.mock.calls[1]![0]).toBe(2002);
     expect(Buffer.from(t.upload.mock.calls[1]![2]).toString()).toBe('Result password=[redacted]');
+  });
+
+  it('repairs a deleted idle topic from Chats without changing its durable model or inbound receipt', async () => {
+    const { backend } = fakeMobile();
+    const topicState = { value: null as unknown };
+    let t = current = fakeTelegram({ link: linked(), topicState, mobile: backend });
+    t.details.mockReturnValue(true);
+    t.chats.mockResolvedValue([chat('a', { working: false })]);
+    t.bot.start();
+    t.queue(t.message(ME, '/topics all'));
+    await t.settled();
+    await press(t, 'mobile:models', 2001);
+    await press(t, button(t, 'Observed model'), 2001);
+    await press(t, button(t, 'High'), 2001);
+    t.queue(t.message(ME, 'First', { message_thread_id: 2001, message_id: 10000 }));
+    await t.settled();
+    const prior = (topicState.value as any).rows[0];
+    t.bot.stop();
+    t = current = fakeTelegram({ link: linked(), topicState, mobile: backend });
+    t.details.mockReturnValue(true);
+    t.chats.mockResolvedValue([chat('a', { working: false })]);
+    t.replies.editForumTopic = p => p.message_thread_id === 2001 ?
+      { ok: false, error_code: 400, description: 'Bad Request: message thread not found' } : { ok: true };
+    t.replies.createForumTopic = () => ({ ok: true, result: { message_thread_id: 3001 } });
+    t.bot.start();
+    await press(t, 'mobile:nav');
+    await press(t, button(t, '⚪ Private a'));
+    expect(t.sent('createForumTopic')).toHaveLength(1);
+    expect((topicState.value as any).rows).toEqual([expect.objectContaining({
+      sessionId: 'a', thread: 3001, number: prior.number, selection: prior.selection,
+      lastInbound: 10000, lastResult: 'sent', answerThrough: prior.answerThrough
+    })]);
+    expect(t.sent('editMessageText').at(-1)?.reply_markup.inline_keyboard[0][0].url).toContain('/3001');
+    t.queue(t.message(ME, 'Stale thread', { message_thread_id: 2001, message_id: 10001 }),
+      t.message(ME, 'Duplicate', { message_thread_id: 3001, message_id: 10000 }),
+      t.message(ME, 'Continue', { message_thread_id: 3001, message_id: 10002 }));
+    await t.settled();
+    expect(backend.send).toHaveBeenCalledTimes(2);
+    expect(backend.send.mock.calls[1]![0]).toMatchObject({ sessionId: 'a', text: 'Continue', selection: prior.selection });
+  });
+
+  it('replaces a definitely deleted panel, retains its ID after pin failure, and never replaces an ambiguous edit', async () => {
+    const { backend } = fakeMobile();
+    const topicState = { value: null as unknown };
+    const t = current = fakeTelegram({ link: linked(), topicState, mobile: backend });
+    t.chats.mockResolvedValue([chat('a')]);
+    t.bot.start();
+    t.queue(t.message(ME, '/topics'));
+    await t.settled();
+    const panel = (topicState.value as any).rows[0].panelId;
+    const count = t.sent().length;
+    t.replies.editMessageText = () => ({ ok: false, error_code: 400, description: 'Bad Request: message to edit not found' });
+    t.replies.pinChatMessage = () => ({ ok: false, error_code: 500 });
+    t.queue(t.message(ME, '/status', { message_thread_id: 2001 }));
+    await t.settled();
+    const replacement = (topicState.value as any).rows[0].panelId;
+    expect(replacement).not.toBe(panel);
+    expect(t.sent()).toHaveLength(count + 1);
+    expect(t.sent('editMessageText').at(-1)?.message_id).toBe(panel);
+    expect(t.sent('pinChatMessage').at(-1)?.message_id).toBe(replacement);
+    t.replies.editMessageText = () => ({ ok: false, error_code: 400, description: 'Bad Request: message is not modified' });
+    t.replies.pinChatMessage = () => ({ ok: true });
+    t.queue(t.message(ME, '/status', { message_thread_id: 2001 }));
+    await t.settled();
+    expect(t.sent()).toHaveLength(count + 1);
+    expect(t.sent('pinChatMessage').at(-1)?.message_id).toBe(replacement);
+    t.replies.editMessageText = () => ({ ok: false, error_code: 500 });
+    t.queue(t.message(ME, '/status', { message_thread_id: 2001 }));
+    await t.settled();
+    expect(t.sent()).toHaveLength(count + 1);
+    expect((topicState.value as any).rows[0].panelId).toBe(replacement);
+  });
+
+  it('recovers expired controls after restart without executing them and refuses inaccessible callbacks', async () => {
+    const { backend } = fakeMobile();
+    const topicState = { value: null as unknown };
+    let t = current = fakeTelegram({ link: linked(), topicState, mobile: backend });
+    t.chats.mockResolvedValue([chat('a')]);
+    t.bot.start();
+    t.queue(t.message(ME, '/topics'));
+    await t.settled();
+    await press(t, 'mobile:home', 2001);
+    const oldStop = button(t, 'Stop');
+    t.bot.stop();
+    t = current = fakeTelegram({ link: linked(), topicState, mobile: backend });
+    t.chats.mockResolvedValue([chat('a')]);
+    t.bot.start();
+    await press(t, oldStop, 2001);
+    expect(t.act).not.toHaveBeenCalled();
+    expect(t.sent('answerCallbackQuery').at(-1)?.text).toBe('Button expired. Open fresh controls.');
+    await press(t, button(t, 'Stop'), 2001);
+    expect(t.act).toHaveBeenCalledExactlyOnceWith('stop', 'a', 'turn-exact');
+    await press(t, 'mobile:projects');
+    const create = button(t, 'Without project');
+    t.queue(t.button(ME, create, { date: 0 }));
+    await t.settled();
+    expect(t.sent('createForumTopic')).toHaveLength(0);
+    t.queue(t.message(ME, '/stop', { is_topic_message: true }));
+    await t.settled();
+    expect(t.targets).not.toHaveBeenCalled();
+  });
+
+  it('keeps an ambiguous unused draft visible, permits explicit discard without deleting Telegram history, and never replays creation', async () => {
+    const { backend } = fakeMobile();
+    const topicState = { value: null as unknown };
+    const t = current = fakeTelegram({ link: linked(), topicState, mobile: backend });
+    t.bot.start();
+    t.queue(t.message(ME, '/topics'));
+    await t.settled();
+    await press(t, 'mobile:projects');
+    const create = button(t, 'Without project');
+    t.replies.createForumTopic = () => { throw new Error('simulated timeout'); };
+    await press(t, create);
+    const prior = (topicState.value as any).rows[0];
+    expect(prior).toMatchObject({ thread: null, draft: { submitted: false } });
+    await press(t, create);
+    expect(t.sent('createForumTopic')).toHaveLength(1);
+    await press(t, 'mobile:nav');
+    await press(t, button(t, '⚠ New chat · 1'));
+    expect(t.sent('editMessageText').at(-1)?.text).toContain('Discarding the draft will not delete');
+    await press(t, button(t, 'Discard unused draft'));
+    expect((topicState.value as any).rows[0]).toMatchObject({ sessionId: prior.sessionId, thread: null, abandoned: true });
+    expect(t.sent('deleteForumTopic')).toHaveLength(0);
+    await press(t, create);
+    expect(t.sent('createForumTopic')).toHaveLength(1);
+    expect(backend.send).not.toHaveBeenCalled();
+    t.replies.createForumTopic = () => ({ ok: true, result: { message_thread_id: 3001 } });
+    await press(t, 'mobile:projects');
+    await press(t, button(t, 'Without project'));
+    expect((topicState.value as any).rows[1]).toMatchObject({ thread: 3001, draft: { submitted: false } });
+  });
+
+  it('reports an uncertain first admission and waits for the reserved chat rather than sending another opening', async () => {
+    const { backend } = fakeMobile();
+    const topicState = { value: null as unknown };
+    let t = current = fakeTelegram({ link: linked(), topicState, mobile: backend });
+    t.bot.start();
+    t.queue(t.message(ME, '/topics'));
+    await t.settled();
+    await press(t, 'mobile:projects');
+    await press(t, button(t, 'Without project'));
+    const draft = (topicState.value as any).rows[0];
+    backend.send.mockResolvedValueOnce('failed');
+    t.queue(t.message(ME, 'First', { message_thread_id: 2001, message_id: 10000 }));
+    await t.settled();
+    expect((topicState.value as any).rows[0]).toMatchObject({ lastResult: 'failed', draft: { submitted: true } });
+    t.bot.stop();
+    t = current = fakeTelegram({ link: linked(), topicState, mobile: backend });
+    t.bot.start();
+    // The outbox is unavailable/uncertain. No second opening is admitted.
+    backend.progress.mockResolvedValueOnce({ queued: 0, activity: '', model: '', turnId: '', opening: 'unknown' } as any);
+    t.queue(t.message(ME, 'Second', { message_thread_id: 2001, message_id: 10001 }));
+    await t.settled();
+    expect(t.sent().at(-1)?.text).toContain('admission is uncertain');
+    expect(backend.send).toHaveBeenCalledTimes(1);
+    await press(t, 'mobile:home', 2001);
+    expect(t.sent('editMessageText').at(-1)?.text).toContain('Refresh its status before sending more');
+    t.chats.mockResolvedValue([chat(draft.sessionId)]);
+    t.queue(t.message(ME, 'Continue', { message_thread_id: 2001, message_id: 10002 }));
+    await t.settled();
+    expect(backend.send).toHaveBeenCalledTimes(2);
+    expect(backend.send.mock.calls[1]![0]).toMatchObject({ sessionId: draft.sessionId, opening: false });
+  });
+
+  it('retires a definitely missing streaming topic but does not automatically recreate it', async () => {
+    const { backend } = fakeMobile();
+    const topicState = { value: null as unknown };
+    const t = current = fakeTelegram({ link: linked(), topicState, mobile: backend });
+    t.chats.mockResolvedValue([chat('a')]);
+    t.details.mockReturnValue(true);
+    backend.partial.mockResolvedValue({ turnId: 'turn-a', text: 'Streaming' });
+    t.replies.sendMessageDraft = () => ({ ok: false, error_code: 400, description: 'Bad Request: message thread not found' });
+    t.bot.start();
+    t.queue(t.message(ME, '/topics'));
+    await t.settled();
+    await t.bot.mirrorCompleted();
+    expect((topicState.value as any).rows[0]).toMatchObject({ sessionId: 'a', thread: null, missing: true });
+    await t.bot.mirrorCompleted();
+    expect(t.sent('createForumTopic')).toHaveLength(1);
+    t.queue(t.message(ME, 'Stale', { message_thread_id: 2001 }));
+    await t.settled();
+    expect(backend.send).not.toHaveBeenCalled();
+  });
+
+  it('bounds a blocked write queue without dispatching the refused writes', async () => {
+    const { backend } = fakeMobile();
+    const t = current = fakeTelegram({ link: linked(), mobile: backend });
+    t.bot.start();
+    await t.settled();
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    t.replies.sendMessage = async () => { await held; return { ok: true, result: { message_id: 1234 } }; };
+    const pending = Array.from({ length: 40 }, (_, i) => t.bot.send('Notice ' + i));
+    await vi.waitFor(() => expect(t.sent()).toHaveLength(1));
+    release();
+    const result = await Promise.all(pending);
+    expect(result.filter(Boolean)).toHaveLength(32);
+    expect(t.sent()).toHaveLength(32);
   });
 
   it('retries only the definitively refused part of a long final after Telegram flood control and a restart', async () => {

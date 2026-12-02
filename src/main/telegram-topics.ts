@@ -6,7 +6,7 @@ import type { StatusChat } from './telegram-status.js';
 type TopicChat = StatusChat & { sessionId: string; paused?: boolean };
 type Draft = { projectId: string | null; submitted: boolean };
 type MirrorReceipt = { end: number; id: string; hash: string; part: number; phase: 'ready' | 'inflight' };
-type Binding = { sessionId: string; thread: number | null; number: number; name: string; answerThrough: number; lastAnswerId?: string; draft?: Draft; selection?: MobileSelection | null; lastInbound?: number; lastResult?: MobileResult | 'claimed'; panelId?: number; mirror?: MirrorReceipt };
+type Binding = { sessionId: string; thread: number | null; number: number; name: string; answerThrough: number; lastAnswerId?: string; draft?: Draft; selection?: MobileSelection | null; lastInbound?: number; lastResult?: MobileResult | 'claimed'; panelId?: number; mirror?: MirrorReceipt; missing?: true; abandoned?: true };
 type TopicState = { scope: string; enabled: boolean; rows: Binding[] };
 type Store = { initial: unknown; save(state: TopicState): Promise<void> };
 const scopeOf = (link: TelegramLink) => JSON.stringify([link.botName, link.userId, link.chatId, link.linkedAt]);
@@ -40,6 +40,8 @@ function readState(raw: unknown): TopicState | null {
     sessions.add(row.sessionId); numbers.add(row.number);
     if (row.thread !== null) threads.add(row.thread);
     if (row.draft && (typeof row.draft.submitted !== 'boolean' || (row.draft.projectId !== null && !/^[0-9a-f-]{36}$/.test(row.draft.projectId)))) return null;
+    if (row.missing !== undefined && (row.missing !== true || row.thread !== null)) return null;
+    if (row.abandoned !== undefined && (row.abandoned !== true || !row.draft || row.draft.submitted || row.thread !== null)) return null;
     if (row.selection != null && !validMobileSelection(row.selection)) return null;
     if (row.lastInbound !== undefined && (!Number.isSafeInteger(row.lastInbound) || row.lastInbound <= 0)) return null;
     if (row.panelId !== undefined && (!Number.isSafeInteger(row.panelId) || row.panelId <= 0)) return null;
@@ -74,13 +76,24 @@ export function createTelegramTopics(deps: {
   const drafts = new Map<number, { turnId: string; id: number; text: string; at: number }>();
   let draftSupported = true;
   const previewAt = new Map<number, number>();
+  let cacheLink = deps.link();
   function serialize<T>(fn: () => Promise<T>): Promise<T> {
-    const result = tail.then(fn);
+    const linked = deps.link();
+    const result = tail.then(() => {
+      if (deps.link() !== linked) throw new Error('Telegram link changed');
+      return fn();
+    });
     tail = result.then(() => undefined, () => undefined);
     return result;
   }
   function current(link = deps.link()) {
-    return link && state?.scope === scopeOf(link) ? state : null;
+    const actual = deps.link();
+    if (cacheLink !== actual) {
+      cacheLink = actual;
+      drafts.clear(); previewAt.clear(); draftSupported = true;
+      retryAt = 0; lastMirrorSendAt = -Infinity;
+    }
+    return link && link === actual && state?.scope === scopeOf(link) ? state : null;
   }
   async function save(next: TopicState, link: TelegramLink) {
     if (!deps.store || deps.link() !== link) throw new Error('Telegram link changed');
@@ -99,45 +112,61 @@ export function createTelegramTopics(deps: {
       const answer = await deps.api(method, params, link, guard);
       if (answer.error_code === 429) {
         const seconds = answer.parameters?.retry_after;
-        retryAt = deps.now() + Math.max(1000, (typeof seconds === 'number' && Number.isFinite(seconds) ? seconds : 30) * 1000);
+        retryAt = deps.now() + 1000 * (typeof seconds === 'number' && Number.isFinite(seconds) ? Math.max(1, Math.min(3600, seconds)) : 30);
       }
       return answer;
     } catch { return null; }
   }
-  async function ensure(chat: TopicChat, link: TelegramLink, draft?: Draft): Promise<number | undefined> {
+  // A definite deletion is not an ambiguous create. Keep all admission/model identity, retire
+  // the old thread and panel, and leave interrupted finals available through Last answer.
+  async function markMissing(active: TopicState, row: Binding, link: TelegramLink) {
+    const next: Binding = { ...row, thread: null, missing: true };
+    delete next.panelId;
+    if (row.mirror) {
+      next.answerThrough = Math.max(row.answerThrough, row.mirror.end);
+      next.lastAnswerId = row.mirror.id;
+      delete next.mirror;
+    }
+    await save({ ...active, rows: active.rows.map(item => item === row ? next : item) }, link);
+    if (row.thread !== null) { drafts.delete(row.thread); previewAt.delete(row.thread); }
+  }
+  async function ensure(chat: TopicChat, link: TelegramLink, draft?: Draft, recover = false): Promise<number | undefined> {
     const active = current(link);
     if (!active?.enabled || deps.link() !== link || chat.own === false || chat.available === false) return;
     const old = active.rows.find(row => row.sessionId === chat.sessionId);
-    if (old) {
-      if (old.thread === null) return;
+    if (old?.abandoned || old?.thread === null && (!old.missing || !recover)) return;
+    if (old && old.thread !== null) {
       if (old.draft && !draft) {
         const updated = { ...old }; delete updated.draft;
         await save({ ...active, rows: active.rows.map(row => row === old ? updated : row) }, link);
-        return ensure(chat, link);
+        return ensure(chat, link, undefined, recover);
       }
       const detailed = deps.details();
       const name = title(chat, old.number);
-      if (old.name !== name) {
+      if (recover || old.name !== name) {
         const answer = await request('editForumTopic', { chat_id: link.chatId, message_thread_id: old.thread, name }, link, () => !detailed || deps.details());
         if (answer?.ok || (answer?.error_code === 400 && /TOPIC_NOT_MODIFIED|not modified/i.test(answer.description ?? ''))) {
           await save({ ...active, rows: active.rows.map(row => row === old ? { ...row, name } : row) }, link);
         } else if (missingTopic(answer)) {
-          await save({ ...active, rows: active.rows.filter(row => row !== old) }, link);
-          return;
-        }
+          await markMissing(active, old, link);
+          return recover ? ensure(chat, link, draft, true) : undefined;
+        } else if (recover) return;
       }
       return old.thread;
     }
     if (deps.now() < retryAt) return;
-    const number = active.rows.reduce((max, row) => Math.max(max, row.number), 0) + 1;
+    const number = old?.number ?? active.rows.reduce((max, row) => Math.max(max, row.number), 0) + 1;
     const detailed = deps.details();
-    const pending: Binding = { sessionId: chat.sessionId, thread: null, number, ...(draft ? { draft } : {}), name: title(chat, number), answerThrough: Math.max(chat.completedEnd ?? 0, deps.now()) };
-    const next = { ...active, rows: [...active.rows, pending] };
+    const pending: Binding = { ...(old ?? {}), sessionId: chat.sessionId, thread: null, number,
+      name: title(chat, number), answerThrough: old?.answerThrough ?? Math.max(chat.completedEnd ?? 0, deps.now()) };
+    delete pending.missing; // durable create intent, including on recreation
+    if (draft) pending.draft = draft; else delete pending.draft;
+    const next = { ...active, rows: old ? active.rows.map(row => row === old ? pending : row) : [...active.rows, pending] };
     await save(next, link);
     const answer = await request('createForumTopic', { chat_id: link.chatId, name: pending.name }, link, () => !detailed || deps.details());
     const thread = (answer?.result as { message_thread_id?: unknown } | undefined)?.message_thread_id;
     if (answer?.ok && validThread(thread) && !active.rows.some(row => row.thread === thread)) {
-      await save({ ...next, rows: [...active.rows, { ...pending, thread }] }, link);
+      await save({ ...next, rows: next.rows.map(row => row === pending ? { ...pending, thread } : row) }, link);
       if (!draft && deps.onCreated) {
         const panelId = await deps.onCreated(chat, thread).catch(() => undefined);
         if (panelId !== undefined && deps.link() === link) {
@@ -165,13 +194,26 @@ export function createTelegramTopics(deps: {
       const row = active.rows.find(item => item.thread === thread);
       if (row && row.panelId !== panelId) await save({ ...active, rows: active.rows.map(item => item === row ? { ...row, panelId } : item) }, link);
     }),
-    pending: () => current()?.enabled ? current()!.rows.filter(row => row.draft && row.thread !== null).map(row => structuredClone(row)) : [],
+    pending: () => current()?.enabled ? current()!.rows.filter(row => row.draft && !row.abandoned).map(row => structuredClone(row)) : [],
+    recoverDraft: (id: string, label: string) => serialize(async () => {
+      const link = deps.link(), row = current(link)?.rows.find(item => item.sessionId === id);
+      if (!link || !row?.draft || row.abandoned) return;
+      return ensure({ sessionId: id, title: label, working: false, approval: false, automation: null }, link, row.draft, true);
+    }),
+    abandonDraft: (id: string) => serialize(async () => {
+      const link = deps.link(), active = current(link), row = active?.rows.find(item => item.sessionId === id);
+      // Only a draft which never claimed a first input may be abandoned. Keep its reservation
+      // as a tombstone; a delayed create response or stale button cannot resurrect it.
+      if (!link || !active?.enabled || !row?.draft || row.draft.submitted || row.thread !== null) return false;
+      await save({ ...active, rows: active.rows.map(item => item === row ? { ...row, abandoned: true } : item) }, link);
+      return true;
+    }),
     createDraft: (id: string, projectId: string | null, title: string) => serialize(async () => {
       const link = deps.link(), active = current(link);
       if (!link || !active?.enabled) return;
       const prior = active.rows.find(row => row.sessionId === id);
       if (prior) return prior.thread ?? undefined;
-      if (active.rows.filter(row => row.draft && !row.draft.submitted).length >= 20) return;
+      if (active.rows.filter(row => row.draft && !row.abandoned && !row.draft.submitted).length >= 20) return;
       return ensure({ sessionId: id, title, working: false, approval: false, automation: null }, link, { projectId, submitted: false });
     }),
     select: (thread: number, selection: MobileSelection | null) => serialize(async () => {
@@ -212,6 +254,7 @@ export function createTelegramTopics(deps: {
       const id = previous?.turnId === partial.turnId ? previous.id : randomInt(1, 2147483647);
       const response = await request('sendMessageDraft', { chat_id: link.chatId, message_thread_id: row.thread, draft_id: id, text }, link, deps.details);
       if (response?.ok) drafts.set(row.thread, { turnId: partial.turnId, id, text, at: deps.now() });
+      else if (missingTopic(response)) await markMissing(active, row, link);
       else if (response?.error_code === 404 || response?.error_code === 400 && /method not found|method is not available/i.test(response.description ?? '')) {
         draftSupported = false;
         deps.log('telegram: streaming drafts are not supported by this Bot API');
@@ -224,12 +267,13 @@ export function createTelegramTopics(deps: {
       const row = current()?.enabled ? current()?.rows.find(row => row.sessionId === sessionId) : undefined;
       return row?.thread ?? undefined;
     },
-    /** A definite missing-thread response is safe to forget. Never discard an ambiguous create. */
-    forgetMissing: (sessionId: string, thread: number, answer: TelegramReply | null) => serialize(async () => {
+    /** Retire only a definitely missing thread; keep its session and durable receipts. */
+    forgetMissing: (sessionId: string, thread: number, answer: TelegramReply | null, expectedLink?: TelegramLink) => serialize(async () => {
       if (!missingTopic(answer)) return false;
       const link = deps.link(), active = current(link);
-      if (!link || !active?.enabled || !active.rows.some(row => row.sessionId === sessionId && row.thread === thread)) return false;
-      await save({ ...active, rows: active.rows.filter(row => row.thread !== thread) }, link);
+      const row = active?.rows.find(row => row.sessionId === sessionId && row.thread === thread);
+      if (!link || expectedLink && link !== expectedLink || !active?.enabled || !row) return false;
+      await markMissing(active, row, link);
       return true;
     }),
     mirror: (chat: TopicChat, read: (id: string, end: number) => Promise<{ id: string; text: string } | null>) => serialize(async () => {
@@ -286,7 +330,7 @@ export function createTelegramTopics(deps: {
         } else {
           if (missingTopic(sent)) {
             const previous = current(link)!;
-            await save({ ...previous, rows: previous.rows.filter(item => item.thread !== thread) }, link);
+            await markMissing(previous, row!, link);
           } else await change({ answerThrough: end, lastAnswerId: id }, true);
           deps.log('telegram: answer mirror incomplete; use /answer to retrieve it again');
           return;
@@ -297,7 +341,8 @@ export function createTelegramTopics(deps: {
     activate: () => serialize(async () => {
       const link = deps.link();
       if (!link || !deps.store || unreadable) return false;
-      const answer = await request('setMySettings', { has_topics_enabled: true, has_topic_sidebar: true }, link);
+      current(link);
+      const answer = await request('setMySettings', { has_topics_enabled: true, has_topic_sidebar: true, callback_query_mode: 'default' }, link);
       // Older API deployments can still use topics enabled via BotFather.
       if (!answer?.ok) {
         const me = await request('getMe', {}, link);
@@ -312,9 +357,9 @@ export function createTelegramTopics(deps: {
       const link = deps.link(), active = current(link);
       if (link && active) await save({ ...active, enabled: false }, link);
     }),
-    ensure: (chat: TopicChat) => serialize(async () => {
+    ensure: (chat: TopicChat, recover = false) => serialize(async () => {
       const link = deps.link();
-      return link ? ensure(chat, link) : undefined;
+      return link ? ensure(chat, link, undefined, recover) : undefined;
     }),
     sync: (chats: TopicChat[], all = false) => serialize(async () => {
       const link = deps.link();
@@ -330,6 +375,10 @@ export function createTelegramTopics(deps: {
           if (result?.ok || result?.error_code === 400 && /not modified/i.test(result.description ?? '')) {
             const previous = current(link)!;
             await save({ ...previous, rows: previous.rows.map(item => item.thread === row.thread ? { ...item, name: anonymous } : item) }, link);
+          } else if (missingTopic(result)) {
+            const previous = current(link)!;
+            const missing = previous.rows.find(item => item.thread === row.thread);
+            if (missing) await markMissing(previous, missing, link);
           }
           changes++;
         }

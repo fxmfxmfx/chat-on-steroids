@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import path from 'node:path';
 
 const fixture = vi.hoisted(() => {
@@ -107,7 +107,11 @@ beforeEach(() => {
   vi.unstubAllGlobals();
   vi.useRealTimers();
   setSystemProxyResolver(null);
+  for (const key of Object.keys(process.env)) {
+    if (/^(https?|all|no)_proxy$/i.test(key)) vi.stubEnv(key, undefined);
+  }
 });
+afterEach(() => vi.unstubAllEnvs());
 
 describe('OpenAI tunnel process ownership', () => {
   it('gives the macOS client its live private temporary directory, and stops it before cleanup', async () => {

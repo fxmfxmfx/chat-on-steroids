@@ -641,13 +641,18 @@ void app.whenReady().then(async () => {
       },
       progress: async id => {
         const session = await getSession(id).catch(() => null);
+        if (session?.origin?.kind === 'worker' || session?.origin?.kind === 'helper') return { queued: 0, issue: true };
         const inputs = (await listInputs()).filter(row => row.sessionId === id);
         const pending = inputs.filter(row => ['queued', 'browser', 'tool'].includes(row.state));
         const latest = inputs.filter(row => row.via === 'telegram').sort((a, b) => b.createdAt - a.createdAt)[0];
+        const opening = inputs.find(row => row.id === id && row.opening && row.via === 'telegram');
+        const openingState = !opening ? 'unknown' as const : opening.state === 'sent' ? 'sent' as const :
+          pending.includes(opening) ? 'pending' as const : 'failed' as const;
         const control = session?.conversationId ? await sessionControlsFor(id).catch(() => null) : null;
         const turnId = control?.activeTurnId ?? control?.heldTurnId ?? undefined;
         const model = session?.selectedModel?.conversationId === session?.conversationId ? session?.selectedModel : undefined;
-        return { queued: pending.length, issue: !!latest && (latest.state === 'failed' || latest.state === 'cancelled' || !!latest.error),
+        if (session?.conversationId && !await sameTelegramSession(id, session.conversationId)) return { queued: 0, issue: true };
+        return { queued: pending.length, opening: openingState, issue: !!latest && (latest.state === 'failed' || latest.state === 'cancelled' || !!latest.error),
           ...(session?.lastToolActivity ? { activity: session.lastToolActivity.title } : {}),
           ...(model ? { model: (telegramModels().find(m => m.id === model.model)?.label ?? model.model) + (model.reasoningEffort ? ' · ' + model.reasoningEffort : '') } : {}),
           ...(turnId ? { turnId } : {}) };

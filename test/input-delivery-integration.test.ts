@@ -4579,3 +4579,163 @@ it('admits a Telegram project opening with a model and an immutable attachment t
   expect((await input.listInputs()).find(row => row.id === followup.inputId)).toMatchObject({ sessionId: id, conversationId, via: 'telegram', ...selection });
   expect(await submitMobile(ports, followup, () => true, download)).toBe('duplicate');
 });
+
+it('drives pairing, native mobile buttons, file staging, browser receipts and restart through the durable app adapter (mock Bot API)', async () => {
+  const { startTelegram, connectTelegram, resetTelegramForTests, noteTelegramSessionChange } = await import('../src/main/telegram-app.js');
+  const { readDurable } = await import('../src/main/durable.js');
+  const { submitMobile, mobileInputId } = await import('../src/main/telegram-mobile.js');
+  const { listProjects, projectWorkspace } = await import('../src/main/projects.js');
+  const { stageInputAttachment, readInputAttachmentChunk } = await import('../src/main/session/input-attachments.js');
+  const { readCompletedFinal, readSessionPlan } = await import('../src/main/session/store.js');
+  const { clearSecret } = await import('../src/main/secrets.js');
+  const folder = path.join(directory, 'mobile-ui-' + randomUUID());
+  await fs.mkdir(folder);
+  await saveConfig({ ...defaultConfig(), roots: [{ name: 'mobile-ui', path: folder }] });
+  const project = await addProject(folder, { chatgpt: 'later' });
+  await writeDurableNow('telegram-link', null);
+  await writeDurableNow('telegram-topics', null);
+  await writeDurableNow('telegram-paused', []);
+  const TOKEN = '123456789:TestOnlySyntheticToken_1234567890';
+  const user = 4242, bytes = Buffer.from('real staged mobile attachment');
+  const selection = { model: 'gpt-6-astra', reasoningEffort: 'high' as const };
+  const models = () => [{ id: selection.model, label: 'Observed model', efforts: [selection.reasoningEffort] }];
+  const known = new Set<string>();
+  const calls: Array<{ method: string; params: Record<string, any> }> = [];
+  let release: (() => void) | null = null, updateId = 100, messageId = 1000, threadId = 2000;
+  const pending: unknown[] = [];
+  const mockFetch = async (url: string, init: { body: string; signal?: AbortSignal }) => {
+    expect(url.startsWith('https://api.telegram.org/bot' + TOKEN + '/')).toBe(true);
+    const method = url.split('/').at(-1)!, params = JSON.parse(init.body);
+    calls.push({ method, params });
+    const answer = (result: unknown) => ({ status: 200, json: async () => ({ ok: true, result }) });
+    if (method === 'getUpdates') {
+      if (params.timeout === 0) return answer([]);
+      if (!pending.length) await new Promise<void>((resolve, reject) => {
+        const abort = () => { release = null; reject(new Error('stopped')); };
+        release = () => { init.signal?.removeEventListener('abort', abort); resolve(); };
+        init.signal?.addEventListener('abort', abort, { once: true });
+      });
+      return answer(pending.splice(0));
+    }
+    if (method === 'getMe') return answer({ username: 'test_only_bot', is_bot: true });
+    if (method === 'createForumTopic') return answer({ message_thread_id: ++threadId });
+    if (method === 'sendMessage') return answer({ message_id: ++messageId });
+    if (method === 'editMessageText') return answer({ message_id: params.message_id });
+    if (method === 'getFile') return answer({ file_path: 'documents/test.txt', file_size: bytes.length });
+    return answer(true);
+  };
+  const fileFetch = vi.fn(async (url: string, init: RequestInit) => {
+    expect(url).toBe('https://api.telegram.org/file/bot' + TOKEN + '/documents/test.txt');
+    expect(init.redirect).toBe('error');
+    return new Response(bytes);
+  });
+  const boot = () => startTelegram({
+    fetch: mockFetch, fileFetch, log: () => undefined, mainText: source => source, details: () => true,
+    chats: async () => (await Promise.all([...known].map(id => getSession(id)))).flatMap(s => s?.conversationId ? [{
+      sessionId: s.id, title: s.title, working: !!s.activeTurnId, approval: false, automation: null,
+      completedEnd: s.lastTurnOutcome === 'completed' ? s.lastTurnEndAt ?? undefined : undefined
+    }] : []),
+    lastAnswer: async id => { const s = await getSession(id); return s?.conversationId ? (await readCompletedFinal(id, s.conversationId))?.text ?? null : null; },
+    completedAnswer: async (id, end) => { const s = await getSession(id); if (!s?.conversationId || s.lastTurnEndAt !== end) return null;
+      const a = await readCompletedFinal(id, s.conversationId); return a ? { id: a.messageId, text: a.text } : null; },
+    deny: async () => 'denied', stop: async () => 'nothing', setAutomation: async () => false, steer: async () => 'refused',
+    mobile: {
+      allowed: () => true, projects: async () => (await listProjects()).filter(p => p.id === project.id).map(p => ({ id: p.id, name: p.name })), models,
+      send: (msg, current, download) => submitMobile({ allowed: () => true, models,
+        project: async id => (await projectWorkspace(id).then(() => true, () => false)) && (await listProjects()).some(p => p.id === id && !p.ungrouped), session: getSession, inputs: input.listInputs,
+        stage: (name, data) => stageInputAttachment({ name, bytes: data }, { has: input.outboxRetainsAttachment }),
+        followUpQueues: () => true, send: input.enqueueInput }, msg, current, download),
+      progress: async id => ({ queued: (await input.listInputs()).filter(r => r.sessionId === id && r.state === 'queued').length }),
+      plan: async id => (await readSessionPlan(id))?.plan ?? [], partial: async () => null, images: async () => [], image: async () => null
+    }
+  });
+  const settle = () => vi.waitFor(() => { expect(pending).toHaveLength(0); expect(release).not.toBeNull(); }, { timeout: 10_000, interval: 20 });
+  const push = async (event: unknown) => {
+    await settle(); pending.push({ update_id: ++updateId, ...(event as object) });
+    const go = release; release = null; go?.(); await settle();
+  };
+  const say = (text: string, thread?: number, extra: Record<string, unknown> = {}) => push({ message: {
+    message_id: ++messageId, text, date: Math.floor(Date.now() / 1000), chat: { id: user, type: 'private' }, from: { id: user },
+    ...(thread ? { message_thread_id: thread } : {}), ...extra
+  } });
+  const press = (data: string, thread?: number) => push({ callback_query: { id: 'q' + updateId, data,
+    from: { id: user }, message: { message_id: messageId, chat: { id: user }, ...(thread ? { message_thread_id: thread } : {}) } } });
+  const keyboard = (label: string) => {
+    const menu = calls.findLast(c => c.params.reply_markup?.inline_keyboard?.flat().some((b: any) => b.text === label));
+    const key = menu?.params.reply_markup.inline_keyboard.flat().find((b: any) => b.text === label);
+    expect(key, label).toBeDefined(); return key.callback_data as string;
+  };
+  try {
+    await boot();
+    const pairing = await connectTelegram(TOKEN);
+    expect(pairing.state).toBe('pairing');
+    await say('/start ' + pairing.code);
+    await press(keyboard('Topics'));
+    expect(calls.find(c => c.method === 'setMySettings')?.params).toMatchObject({ has_topics_enabled: true, has_topic_sidebar: true, callback_query_mode: 'default' });
+    await press(keyboard('New chat'));
+    await press(keyboard(project.name));
+    const ledger = await readDurable<any>('telegram-topics');
+    const draft = ledger.rows[0], id = draft.sessionId, thread = draft.thread;
+    expect(draft).toMatchObject({ thread: 2001, draft: { projectId: project.id, submitted: false } });
+    expect(await getSession(id)).toBeNull();
+    await press('mobile:models', thread);
+    await press(keyboard('Observed model'), thread);
+    await press(keyboard('High'), thread);
+    await say('', thread, { message_id: 10000, text: undefined, caption: 'Inspect the file', document: { file_id: 'mock_document', file_name: 'test.txt', file_size: bytes.length } });
+    expect(fileFetch).toHaveBeenCalledTimes(1);
+    const entry = (await input.listInputs()).find(r => r.id === id)!;
+    expect(entry).toMatchObject({ opening: true, via: 'telegram', sessionId: id, projectId: project.id, ...selection, attachments: [{ name: 'test.txt', size: bytes.length }] });
+    const owner = 'mobile-ui-browser', conversationId = randomUUID();
+    expect((await post('/input/claim', { id, owner, conversationId: null, requiresAuthorization: true })).body.input).toMatchObject({ id, ...selection });
+    expect(Buffer.from(await readInputAttachmentChunk(entry.attachments![0]!, 0), 'base64')).toEqual(bytes);
+    expect((await post('/input/claim', { id, owner, conversationId: null, authorize: true })).body.ok).toBe(true);
+    expect((await post('/input/bind', { id, owner, conversationId })).body.ok).toBe(true);
+    expect((await post('/input/ack', { id, owner, conversationId, messageId: randomUUID() })).body.ok).toBe(true);
+    known.add(id);
+    const turnId = randomUUID(), at = Date.now();
+    expect((await post('/events', { conversationId, events: [
+      { kind: 'turn_start', turnId, time: at },
+      { kind: 'assistant_message', messageId: randomUUID(), turnId, text: 'Verified final from recorder', state: 'final', final: true, time: at + 1 },
+      { kind: 'turn_end', turnId, outcome: 'completed', time: at + 2 }
+    ] })).status).toBe(200);
+    noteTelegramSessionChange([id]);
+    await vi.waitFor(() => expect(calls.some(c => c.method === 'sendMessage' && c.params.message_thread_id === thread && c.params.text === 'Verified final from recorder')).toBe(true), { timeout: 10_000 });
+    await settle(); await flushDurable();
+    resetTelegramForTests(); input.resetInputForTests();
+    await boot();
+    await say('Duplicate', thread, { message_id: 10000 });
+    expect((await input.listInputs()).filter(r => r.via === 'telegram')).toHaveLength(1);
+    await say('Continue from phone', thread, { message_id: 10001 });
+    const link = await readDurable<any>('telegram-link');
+    expect((await input.listInputs()).find(r => r.id === mobileInputId(link, 10001))).toMatchObject({ sessionId: id, conversationId, via: 'telegram', ...selection });
+    expect(calls.filter(c => c.method === 'createForumTopic')).toHaveLength(1);
+    expect(calls.filter(c => c.method === 'sendMessage' && c.params.text === 'Verified final from recorder')).toHaveLength(1);
+  } finally {
+    resetTelegramForTests();
+    await flushDurable();
+    await clearSecret('telegramBotToken');
+    await writeDurableNow('telegram-link', null);
+    await writeDurableNow('telegram-topics', null);
+  }
+}, 45_000);
+
+it('refuses a Telegram opening if its project disappears while an attachment is being downloaded', async () => {
+  const { submitMobile } = await import('../src/main/telegram-mobile.js');
+  const { removeProject, projectWorkspace, listProjects } = await import('../src/main/projects.js');
+  const { stageInputAttachment } = await import('../src/main/session/input-attachments.js');
+  const folder = path.join(directory, 'removed-mobile-project-' + randomUUID());
+  await fs.mkdir(folder);
+  await saveConfig({ ...defaultConfig(), roots: [{ name: 'removed-mobile-project', path: folder }] });
+  const project = await addProject(folder, { chatgpt: 'later' }), id = randomUUID();
+  const result = await submitMobile({ allowed: () => true, models: () => [],
+    project: async candidate => (await projectWorkspace(candidate).then(() => true, () => false)) && (await listProjects()).some(p => p.id === candidate && !p.ungrouped), session: getSession, inputs: input.listInputs,
+    stage: (name, bytes) => stageInputAttachment({ name, bytes }, { has: input.outboxRetainsAttachment }),
+    followUpQueues: () => true, send: input.enqueueInput },
+    { sessionId: id, opening: true, inputId: id, projectId: project.id, selection: null, text: 'Do not open',
+      file: { id: 'mock', name: 'test.txt' }, messageTime: Date.now() }, () => true, async () => {
+      await removeProject(project.id); return Buffer.from('test');
+    });
+  expect(result).toBe('project');
+  expect(await getSession(id)).toBeNull();
+  expect((await input.listInputs()).some(row => row.id === id)).toBe(false);
+});

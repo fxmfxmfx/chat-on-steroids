@@ -2308,6 +2308,27 @@ describe('Astra delivery boundaries and stacked direct input', () => {
     expect(await offerToolInput(sessionId, binding.conversationId, 'ordinary', now)).toEqual([]);
     expect(await offerToolInput(sessionId, binding.conversationId, 'finish', now, true)).toHaveLength(1);
   });
+  it('keeps an explicit Telegram model selection on the native browser after-turn route across restart', async () => {
+    binding.activeTurnId = 'active-astra';
+    binding.end = { kind: 'turn_start', turnId: 'active-astra', outcome: 'unknown', time: now };
+    const args = input({ mode: 'auto', via: 'telegram', model: 'gpt-6-astra', reasoningEffort: 'high' });
+    expect(await enqueueInput(args)).toMatchObject({ mode: 'after-turn', requestedMode: 'auto', transportIntent: 'browser', model: args.model, reasoningEffort: 'high' });
+    expect(await hasEligibleToolInput(sessionId, true)).toBe(false);
+    expect(await offerToolInput(sessionId, binding.conversationId, 'finish', now, true)).toEqual([]);
+    resetInputForTests();
+    expect(await enqueueInput(args)).toMatchObject({ id: args.id, mode: 'after-turn', transportIntent: 'browser' });
+    binding.activeTurnId = null;
+    binding.end = { kind: 'turn_end', turnId: 'active-astra', outcome: 'completed', time: ++now };
+    expect(await claimBrowserInput(args.id, 'page', binding.conversationId, true)).toMatchObject({ id: args.id, model: args.model, reasoningEffort: 'high' });
+  });
+  it('keeps an explicit Telegram model on the browser route even if only bridge activity is known', async () => {
+    configureInputDelivery({ applyAutomation: automate, changed, activity: () => ({ possible: true, exact: true }) });
+    const row = await enqueueInput(input({ via: 'telegram', model: 'gpt-6-astra', reasoningEffort: 'medium' }));
+    expect(row).toMatchObject({ mode: 'auto', transportIntent: 'browser' });
+    expect(await hasEligibleToolInput(sessionId, true)).toBe(false);
+    expect(await offerToolInput(sessionId, binding.conversationId, 'finish', now, true)).toEqual([]);
+    expect(await claimBrowserInput(row.id, 'page', binding.conversationId)).toBeNull();
+  });
   it.each(['disabled', 'worker', 'helper', 'non-astra'])('does not map after-turn for %s', async condition => {
     binding.activeTurnId = 'active';
     if (condition === 'disabled') binding.finishEnabled = false;

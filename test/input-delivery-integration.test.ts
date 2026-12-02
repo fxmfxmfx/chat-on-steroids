@@ -4534,3 +4534,48 @@ it('records an automatic send acknowledged while the own-sent store was unreadab
   await flushDurable();
   expect(JSON.stringify(await readDurable('own-sent-receipts'))).toContain('unreadable-message');
 });
+
+it('admits a Telegram project opening with a model and an immutable attachment through the real outbox and browser bridge', async () => {
+  const { submitMobile, mobileInputId } = await import('../src/main/telegram-mobile.js');
+  const { stageInputAttachment, readInputAttachmentChunk } = await import('../src/main/session/input-attachments.js');
+  const { projectWorkspace } = await import('../src/main/projects.js');
+  const folder = path.join(directory, 'mobile-project-' + randomUUID());
+  await fs.mkdir(folder);
+  const config = defaultConfig();
+  await saveConfig({ ...config, roots: [{ name: 'mobile-project', path: folder }] });
+  const project = await addProject(folder, { chatgpt: 'later' });
+  const id = randomUUID();
+  const link = { userId: 42, chatId: 42, botName: '@test_bot', userName: 'test', linkedAt: 123 };
+  const selection = { model: 'gpt-6-astra', reasoningEffort: 'high' as const };
+  const ports = {
+    allowed: () => true,
+    models: () => [{ id: selection.model, label: 'Observed', efforts: [selection.reasoningEffort] }],
+    project: (id: string) => projectWorkspace(id).then(() => true, () => false),
+    session: getSession, inputs: input.listInputs, followUpQueues: () => true,
+    stage: (name: string, bytes: Uint8Array) => stageInputAttachment({ name, bytes }, { has: input.outboxRetainsAttachment }),
+    send: input.enqueueInput
+  };
+  const data = Buffer.from('mobile document');
+  const download = vi.fn(async () => data);
+  const opening = { sessionId: id, opening: true, inputId: id, projectId: project.id, selection, text: 'Inspect the attached document',
+    file: { id: 'opaque', name: 'document.txt', size: data.length }, messageTime: Date.now() };
+  expect(await submitMobile(ports, opening, () => true, download)).toBe('sent');
+  expect((await getSession(id))?.projectId).toBe(project.id);
+  const durable = (await input.listInputs()).find(row => row.id === id)!;
+  expect(durable).toMatchObject({ opening: true, sessionId: id, projectId: project.id, via: 'telegram', ...selection, attachments: [{ name: 'document.txt', size: data.length }] });
+  await flushDurable(); input.resetInputForTests();
+  expect(await submitMobile(ports, opening, () => true, download)).toBe('duplicate');
+  expect(download).toHaveBeenCalledTimes(1);
+  const owner = 'mobile-browser', conversationId = randomUUID();
+  const claim = await post('/input/claim', { id, owner, conversationId: null, requiresAuthorization: true });
+  expect(claim.body.input).toMatchObject({ id, ...selection, attachments: [{ id: durable.attachments![0]!.id }] });
+  expect(Buffer.from(await readInputAttachmentChunk(durable.attachments![0]!, 0), 'base64')).toEqual(data);
+  expect((await post('/input/claim', { id, owner, conversationId: null, authorize: true })).body.ok).toBe(true);
+  expect((await post('/input/bind', { id, owner, conversationId })).body.ok).toBe(true);
+  expect((await post('/input/ack', { id, owner, conversationId, messageId: randomUUID() })).body.ok).toBe(true);
+  expect((await getSession(id))?.conversationId).toBe(conversationId);
+  const followup = { ...opening, opening: false, projectId: null, file: undefined, inputId: mobileInputId(link, 100), text: 'Continue the same chat' };
+  expect(await submitMobile(ports, followup, () => true, download)).toBe('sent');
+  expect((await input.listInputs()).find(row => row.id === followup.inputId)).toMatchObject({ sessionId: id, conversationId, via: 'telegram', ...selection });
+  expect(await submitMobile(ports, followup, () => true, download)).toBe('duplicate');
+});

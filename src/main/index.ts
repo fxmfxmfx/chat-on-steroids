@@ -1,6 +1,9 @@
 import { appBrand, refreshNativeBrand } from './app-brand.js';
 import { closeRemoteSessions } from './remote/ssh.js';
 import { sendDesktopInput, stopInputStartup } from './session/start-input.js';
+import { submitMobile } from './telegram-mobile.js';
+import { stageInputAttachment } from './session/input-attachments.js';
+import { listProjects, projectWorkspace } from './projects.js';
 import { steerFromTelegram } from './telegram-steer.js';
 import { browserExtensionRequired } from '../shared/types.js';
 import { requestSessionFinishGoal, setFinishNotifier } from './session/finish.js';
@@ -28,7 +31,7 @@ import {
 } from './connection.js';
 import { setSystemProxyResolver } from './tunnel/index.js';
 import { configureAppProxy, refreshAppProxy } from './app-proxy.js';
-import { openSessionChat, registerIpc } from './ipc.js';
+import { openSessionChat, registerIpc, rendererRetainsDraftAttachment } from './ipc.js';
 import { getChatModels, restoreChatModels, startChatModelDiscovery } from './chat-models.js';
 import { flushLogBeforeExit, initLogFile, logError, logInfo, logWarn, onLog, snapshotLogOnCrash } from './logger.js';
 import { noteRuntimeEvent, tallyLogEntry } from './diagnostics-facts.js';
@@ -47,9 +50,9 @@ import { executableFingerprint, initKeychainNotice } from './keychain-notice.js'
 import { pluginManager } from './plugins/manager.js';
 import { onSessionAutomationChange, sessionActivityExpiresAt, sessionControlsFor, sessionHoldsTurn, setBrowserOpener, setBrowserWorkArea, setSessionAutomation, shutdownBridge, startBridge, stopSessionTurn } from './bridge.js';
 import { setStuckNotifier } from './stuck-notice.js';
-import { flushSessions, getSession, getSessionOrNullIfMissing, initSessionStore, listSessions, readCompletedFinal, readRecentEvents, setRecordingStorageLimit } from './session/store.js';
+import { flushSessions, getSession, getSessionOrNullIfMissing, initSessionStore, listSessions, readCompletedFinal, readRecentEvents, readSessionPlan, readOverflowText, readAsset, setRecordingStorageLimit } from './session/store.js';
 import { runDueSchedules, safeFailureReason, type RunnerDeps } from './scheduled-runs.js';
-import { deliveryProof, enqueueInput, listInputs } from './session/input.js';
+import { deliveryProof, enqueueInput, listInputs, outboxRetainsAttachment } from './session/input.js';
 import { createTurnNotifier } from './turn-notifications.js';
 import { clickFinishedChatNotification, finishedNoticeRetention } from './finished-notification-click.js';
 import { DEFAULT_RECORDING_STORAGE_GIB } from '../shared/session.js';
@@ -586,15 +589,94 @@ void app.whenReady().then(async () => {
   // Telegram's pause stands only until the person's own control changes the switch (#1990).
   onSessionAutomationChange((sessionId, on, from) => { if (from !== 'Telegram') noteAutomationChanged(sessionId, on); });
   // A Telegram bot of the person's own, as a second phone destination (#1934): outgoing requests only.
+  const telegramAllowed = () => ({ ...DEFAULT_PHONE_PUSH, ...getConfig().ui.phonePush }).telegramSteer === true;
+  const telegramModels = () => {
+    const catalog = getChatModels();
+    return catalog.state === 'ready' ? catalog.models : [];
+  };
+  const telegramOwnedSession = async (id: string) => {
+    const session = await getSession(id).catch(() => null);
+    return session?.conversationId && session.origin?.kind !== 'worker' && session.origin?.kind !== 'helper' ? session : null;
+  };
+  const sameTelegramSession = async (id: string, conversationId: string | null) =>
+    !!conversationId && (await telegramOwnedSession(id))?.conversationId === conversationId;
+  const recordedTelegramImages = async (id: string) => {
+    const session = await telegramOwnedSession(id);
+    if (!session) return [];
+    const events = await readRecentEvents(id, 20, { kinds: ['native_image'], acceptEvent: event =>
+      event.kind === 'native_image' && event.previewStatus === 'available' && event.providerStatus === 'finished_successfully' && !!event.asset });
+    if (!await sameTelegramSession(id, session.conversationId)) return [];
+    return events.flatMap(event => event.kind === 'native_image' && event.asset &&
+      ['image/png', 'image/jpeg'].includes(event.asset.mimeType) ? [event.asset] : []);
+  };
+  const telegramLastAnswer = async (id: string) => {
+    const session = await telegramOwnedSession(id);
+    if (!session) return null;
+    const [answer] = await readRecentEvents(id, 1, { kinds: ['assistant_message'], acceptEvent: event => event.kind === 'assistant_message' && event.final && !event.retracted });
+    if (answer?.kind !== 'assistant_message') return null;
+    const text = answer.message.assetId ? await readOverflowText(id, answer.message.assetId) ?? answer.message.text : answer.message.text;
+    return await sameTelegramSession(id, session.conversationId) ? text : null;
+  };
   void startTelegram({
+    fileFetch: (url, init) => net.fetch(url, init),
+    mobile: {
+      allowed: telegramAllowed,
+      projects: async () => (await listProjects()).filter(project => !project.ungrouped).map(({ id, name }) => ({ id, name })),
+      models: telegramModels,
+      send: (input, current, download) => submitMobile({
+        allowed: telegramAllowed, models: telegramModels,
+        project: async id => (await projectWorkspace(id).then(() => true, () => false)) &&
+          (await listProjects()).some(project => project.id === id && !project.ungrouped),
+        session: getSession, inputs: listInputs, followUpQueues: () => getConfig().ui.followUp === 'queue',
+        stage: (name, bytes) => stageInputAttachment({ name, bytes }, {
+          has: id => outboxRetainsAttachment(id) || rendererRetainsDraftAttachment(window && !window.isDestroyed() ? window.webContents : undefined, id)
+        }),
+        send: sendDesktopInput
+      }, input, current, download),
+      plan: async id => {
+        const session = await telegramOwnedSession(id);
+        if (!session) return [];
+        const plan = await readSessionPlan(id);
+        return await sameTelegramSession(id, session.conversationId) ? plan?.plan.map(({ step, status }) => ({ step, status })) ?? [] : [];
+      },
+      progress: async id => {
+        const session = await getSession(id).catch(() => null);
+        const inputs = (await listInputs()).filter(row => row.sessionId === id);
+        const pending = inputs.filter(row => ['queued', 'browser', 'tool'].includes(row.state));
+        const latest = inputs.filter(row => row.via === 'telegram').sort((a, b) => b.createdAt - a.createdAt)[0];
+        const control = session?.conversationId ? await sessionControlsFor(id).catch(() => null) : null;
+        const turnId = control?.activeTurnId ?? control?.heldTurnId ?? undefined;
+        const model = session?.selectedModel?.conversationId === session?.conversationId ? session?.selectedModel : undefined;
+        return { queued: pending.length, issue: !!latest && (latest.state === 'failed' || latest.state === 'cancelled' || !!latest.error),
+          ...(session?.lastToolActivity ? { activity: session.lastToolActivity.title } : {}),
+          ...(model ? { model: (telegramModels().find(m => m.id === model.model)?.label ?? model.model) + (model.reasoningEffort ? ' · ' + model.reasoningEffort : '') } : {}),
+          ...(turnId ? { turnId } : {}) };
+      },
+      partial: async id => {
+        const session = await getSession(id);
+        if (!session?.conversationId || !session.activeTurnId || session.origin?.kind === 'worker' || session.origin?.kind === 'helper') return null;
+        const turnId = session.activeTurnId;
+        const [part] = await readRecentEvents(id, 1, { kinds: ['assistant_message'], acceptEvent: event =>
+          event.kind === 'assistant_message' && event.turnId === turnId && event.state === 'streaming' && !event.final && !event.retracted });
+        const current = await telegramOwnedSession(id);
+        return part?.kind === 'assistant_message' && current?.conversationId === session.conversationId && current.activeTurnId === turnId
+          ? { turnId, text: part.message.text } : null;
+      },
+      images: async id => (await recordedTelegramImages(id)).map((asset, i) => ({ id: asset.id, name: 'Image ' + (i + 1) + (asset.mimeType === 'image/png' ? '.png' : '.jpg') })),
+      image: async (id, assetId) => {
+        const session = await telegramOwnedSession(id);
+        if (!session) return null;
+        const asset = (await recordedTelegramImages(id)).find(item => item.id === assetId);
+        if (!asset) return null;
+        const bytes = await readAsset(id, asset.id, 8 * 1024 * 1024);
+        return bytes && await sameTelegramSession(id, session.conversationId) ? { name: 'image' + (asset.mimeType === 'image/png' ? '.png' : '.jpg'), bytes } : null;
+      }
+    },
     fetch: (url, init) => net.fetch(url, init),
     log: logInfo,
     mainText,
     details: () => ({ ...DEFAULT_PHONE_PUSH, ...getConfig().ui.phonePush }).includeDetails,
-    lastAnswer: async id => {
-      const [answer] = await readRecentEvents(id, 1, { kinds: ['assistant_message'], acceptEvent: event => event.kind === 'assistant_message' && event.final && !event.retracted });
-      return answer?.kind === 'assistant_message' ? answer.message.text : null;
-    },
+    lastAnswer: telegramLastAnswer,
     completedAnswer: async (id, end) => {
       const session = await getSession(id);
       if (!session?.conversationId || session.activeTurnId || session.lastTurnOutcome !== 'completed' || session.lastTurnEndAt !== end ||
@@ -604,17 +686,23 @@ void app.whenReady().then(async () => {
       if (!answer || current?.conversationId !== session.conversationId || current.activeTurnId ||
           current.lastTurnOutcome !== 'completed' || current.lastTurnEndAt !== end ||
           current.origin?.kind === 'worker' || current.origin?.kind === 'helper') return null;
-      return { id: answer.messageId, text: answer.text };
+      const [recorded] = await readRecentEvents(id, 1, { kinds: ['assistant_message'], acceptEvent: event =>
+        event.kind === 'assistant_message' && event.messageId === answer.messageId && event.final && !event.retracted });
+      const full = recorded?.kind === 'assistant_message' && recorded.message.assetId
+        ? await readOverflowText(id, recorded.message.assetId) ?? answer.text : answer.text;
+      const latest = await telegramOwnedSession(id);
+      if (latest?.conversationId !== session.conversationId || latest.activeTurnId || latest.lastTurnEndAt !== end || latest.lastTurnOutcome !== 'completed') return null;
+      return { id: answer.messageId, text: full };
     },
     chats: async () => statusChatsFrom(await listSessions(),
       { goal: goalSwitchFor, card: approvalCardView, activityExpiresAt: sessionActivityExpiresAt,
         held: sessionHoldsTurn }, Date.now()),
     // Phase 2 (2026-10-31): the app's own Stop and Goal/Loop switch, and the composer's send path.
-    stop: async sessionId => {
+    stop: async (sessionId, expectedTurn) => {
       try {
         const controls = await sessionControlsFor(sessionId);
         const turnId = controls.activeTurnId ?? controls.heldTurnId;
-        if (!turnId) return 'nothing';
+        if (!turnId || expectedTurn !== undefined && expectedTurn !== turnId) return 'nothing';
         await stopSessionTurn(sessionId, turnId, { from: 'Telegram' });
         logInfo(`telegram: Stop requested for session ${sessionId}, turn ${turnId}`);
         return 'done';
@@ -636,7 +724,7 @@ void app.whenReady().then(async () => {
       }
     },
     steer: (sessionId, text) => steerFromTelegram({
-      allowed: () => ({ ...DEFAULT_PHONE_PUSH, ...getConfig().ui.phonePush }).telegramSteer === true,
+      allowed: telegramAllowed,
       session: getSession,
       followUpQueues: () => getConfig().ui.followUp === 'queue',
       send: sendDesktopInput,

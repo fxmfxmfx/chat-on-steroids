@@ -22,6 +22,9 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { createMobileMenu, MOBILE_PAGES, type MobileAction } from './telegram-mobile-menu.js';
+import { mobileInputId, mobileText, mobileInlineAnswer, selectionAvailable, type MobileBackend, type MobileFile, type MobileResult } from './telegram-mobile.js';
+import { extractTelegramFile } from './telegram-files.js';
 import { createTelegramTopics, topicAnswerParts } from './telegram-topics.js';
 import type { StatusChat } from './telegram-status.js';
 
@@ -36,7 +39,7 @@ export interface TelegramLink {
 }
 
 type RemoteChat = StatusChat & { sessionId: string; paused?: boolean };
-type ChatButton = { page: number } | { sessionId: string; action: 'open' | 'write' | 'answer' | ChatAction; number: number; thread?: number };
+type ChatButton = { mobile: MobileAction; thread?: number } | { page: number } | { sessionId: string; action: 'open' | 'write' | 'answer' | ChatAction; number: number; thread?: number };
 
 export type TelegramState = 'off' | 'pairing' | 'linked' | 'conflict' | 'token-refused';
 
@@ -57,6 +60,9 @@ export interface TelegramDeps {
   saveLink(link: TelegramLink | null): Promise<void>;
   /** One Bot API call. Throws only when Telegram could not be reached. */
   api(token: string, method: string, params: Record<string, unknown>, signal?: AbortSignal): Promise<TelegramReply>;
+  mobile?: MobileBackend;
+  download?(file: MobileFile, current: () => boolean): Promise<Uint8Array>;
+  upload?(thread: number, name: string, bytes: Uint8Array, current: () => boolean): Promise<TelegramReply>;
   topicStore?: Parameters<typeof createTelegramTopics>[0]['store'];
   now(): number;
   log(line: string): void;
@@ -71,7 +77,7 @@ export interface TelegramDeps {
   /** The chats `/stop`, `/pause` or `/resume` could mean right now, when no notification says which. */
   targets(action: ChatAction): Promise<Array<{ sessionId: string }>>;
   /** Stops a chat's turn, turns its Goal or Loop off, or back on after a pause from here. */
-  act(action: ChatAction, sessionId: string): Promise<'done' | 'nothing' | 'failed' | 'refused'>;
+  act(action: ChatAction, sessionId: string, expectedTurn?: string): Promise<'done' | 'nothing' | 'failed' | 'refused'>;
   /** A reply to a notification, sent to that chat as the person's message (its own switch). */
   steer(sessionId: string, text: string): Promise<'sent' | 'queued' | 'off' | 'refused' | 'failed'>;
   text(source: TelegramText, values?: readonly (string | number)[]): string;
@@ -120,7 +126,22 @@ export type TelegramText =
   | 'Topic synchronization is off. Existing topics are kept.'
   | 'This topic is not linked to an available chat. Use /chats in General.'
   | 'Write directly here to send an instruction. /status shows controls; /answer shows the last answer.'
-  | 'Use /topics in General to enable native chat topics.';
+  | 'Use /topics in General to enable native chat topics.'
+  | 'New chat' | 'Model' | 'Plan' | 'Files' | 'Automatic'
+  | 'Choose a project' | 'Without project' | 'Project is no longer available.'
+  | 'Opening chat' | 'New chat — send your first task'
+  | 'Choose model for the next message' | 'Choose reasoning effort' | 'No model catalog. Refresh models in CoS.'
+  | 'Selected model is no longer available.' | 'Queued messages: {0}' | 'Current model: {0}' | 'Next message: {0}'
+  | 'Delivery needs attention. Check the chat in CoS.' | 'Write a task or attach a file in this topic.'
+  | 'Could not create a topic. Check CoS before trying again.' | 'No recorded plan yet.'
+  | 'Recorded images and answer export' | 'Export answer (.txt)' | 'File is unavailable or Telegram refused it.'
+  | 'Attach one document or photo at a time (up to 20 MB).' | 'See attached file.'
+  | 'File could not be downloaded or staged. Send it again.'
+  | 'Chat is opening. Refresh its status before sending more.'
+  | 'This message was already handled.' | 'Message admission is uncertain. Check CoS before resending.'
+  | 'Open /status for controls, or use the pinned panel.'
+  | 'Answer is longer. Open Files to export the full recorded text.'
+  | 'Instant' | 'Minimal' | 'Low' | 'Medium' | 'High' | 'Extra high' | 'Max' | 'Ultra' | 'Pro';
 
 /** What each action answers: done, nothing to do there, nothing anywhere (no reply given). */
 const ACTION_TEXTS: Record<ChatAction, { done: TelegramText; nothing: TelegramText; none: TelegramText }> = {
@@ -153,7 +174,7 @@ export const isTelegramToken = (token: string): boolean => TOKEN.test(token.trim
 
 type Update = {
   update_id: number;
-  message?: { message_id: number; date: number; text?: string; message_thread_id?: number; is_topic_message?: boolean; chat: { id: number; type: string }; from?: { id: number; is_bot?: boolean; username?: string; first_name?: string };
+  message?: { message_id: number; date: number; text?: string; caption?: string; document?: { file_id?: unknown; file_name?: unknown; file_size?: unknown }; photo?: Array<{ file_id?: unknown; file_size?: unknown }>; media_group_id?: string; message_thread_id?: number; is_topic_message?: boolean; chat: { id: number; type: string }; from?: { id: number; is_bot?: boolean; username?: string; first_name?: string };
     reply_to_message?: { message_id: number } };
   callback_query?: { id: string; data?: string; from: { id: number }; message?: { message_id: number; chat: { id: number }; text?: string; message_thread_id?: number } };
 };
@@ -165,27 +186,54 @@ export function createTelegram(deps: TelegramDeps) {
   let loop: AbortController | null = null;
   let offset = 0;
   let strangersLoggedAt = -Infinity;
+  let outbound = Promise.resolve();
+  let writeAt = 0, floodUntil = 0;
+  let alive = true;
+  function scheduleWrite(link: TelegramLink | null, perform: () => Promise<TelegramReply>, spacing = 1050): Promise<TelegramReply> {
+    const run = outbound.then(async () => {
+      if (!alive || deps.link() !== link) return { ok: false };
+      if (deps.now() < floodUntil) return { ok: false, error_code: 429, parameters: { retry_after: Math.ceil((floodUntil - deps.now()) / 1000) } };
+      if (writeAt > deps.now()) await deps.sleep(writeAt - deps.now(), loop?.signal ?? new AbortController().signal);
+      if (!alive || deps.link() !== link) return { ok: false };
+      writeAt = deps.now() + spacing;
+      const result = await perform();
+      if (result.error_code === 429) floodUntil = deps.now() + 1000 * Math.max(1, Math.min(3600, result.parameters?.retry_after ?? 30));
+      return result;
+    });
+    outbound = run.then(() => undefined, () => undefined);
+    return run;
+  }
+  async function apiFor(link: TelegramLink | null, method: string, params: Record<string, unknown>, signal?: AbortSignal, guard?: () => boolean): Promise<TelegramReply> {
+    const send = async () => {
+      const token = await deps.token();
+      if (!token || deps.link() !== link || !alive || guard && !guard()) return { ok: false, error_code: 403, description: 'local authorization changed' };
+      return deps.api(token, method, params, signal);
+    };
+    if (deps.mobile && link && !['getUpdates', 'getMe', 'answerCallbackQuery'].includes(method)) {
+      return scheduleWrite(link, send, ['sendMessage', 'sendMessageDraft', 'createForumTopic'].includes(method) ? 1050 : 250);
+    }
+    return send();
+  }
   const buttons = new Map<string, { sessionId: string; cardId: string; thread?: number }>();
   /** Telegram's id of each notification about a chat, to that chat. */
   const notices = new Map<number, string>();
   const chatButtons = new Map<string, ChatButton>();
   const PAGE_SIZE = 8;
+  let mobileMenu: ReturnType<typeof createMobileMenu> | undefined;
   const topics = createTelegramTopics({
     store: deps.topicStore, link: deps.link, details: deps.details, now: deps.now,
     anonymous: number => deps.text('Chat {0}', [number]), log: deps.log,
+    overflowHint: () => deps.text('Answer is longer. Open Files to export the full recorded text.'),
     sleep: ms => deps.sleep(ms, new AbortController().signal),
-    api: async (method, params, link) => {
-      const token = await deps.token();
-      if (!token || deps.link() !== link) throw new Error('Telegram link changed');
-      return deps.api(token, method, params);
-    }
+    onCreated: async (_chat, thread) => mobileMenu?.home(thread, undefined, true),
+    api: (method, params, link, guard) => apiFor(link, method, params, undefined, guard)
   });
   let nextTopicSync = 0;
   let mirrorTask: Promise<void> | null = null;
   let mirrorAll = false;
   const mirrorIds = new Set<string>();
   function mirrorCompleted(ids?: readonly string[]): Promise<void> {
-    if (!topics.enabled() || !deps.completedAnswer) return Promise.resolve();
+    if (!alive || !topics.enabled() || (!deps.completedAnswer && !deps.mobile)) return Promise.resolve();
     if (ids) {
       for (const id of ids) if (topics.thread(id) !== undefined) mirrorIds.add(id);
     } else mirrorAll = true;
@@ -199,7 +247,8 @@ export function createTelegram(deps: TelegramDeps) {
           const chats = await ownChats();
           for (const chat of chats) {
             if ((all || selected.has(chat.sessionId)) && topics.thread(chat.sessionId) !== undefined) {
-              await topics.mirror(chat, deps.completedAnswer!);
+              if (deps.completedAnswer) await topics.mirror(chat, deps.completedAnswer);
+              if (deps.mobile) await topics.preview(chat, deps.mobile.partial);
             }
           }
         } catch { deps.log('telegram: could not mirror a completed answer'); }
@@ -220,19 +269,16 @@ export function createTelegram(deps: TelegramDeps) {
   const newCode = () => deps.random(8).map(byte => CODE_ALPHABET[(byte & 0xff) % CODE_ALPHABET.length]).join('');
 
   async function call(method: string, params: Record<string, unknown>, signal?: AbortSignal): Promise<TelegramReply> {
-    const link = deps.link();
-    const token = await deps.token();
-    if (!token || deps.link() !== link) return { ok: false, description: 'no token or link changed' };
-    return deps.api(token, method, params, signal);
+    return apiFor(deps.link(), method, params, signal);
   }
 
-  async function reply(chatId: number, text: string, extra: Record<string, unknown> = {}): Promise<TelegramReply | null> {
+  async function reply(chatId: number, text: string, extra: Record<string, unknown> = {}, guard?: () => boolean): Promise<TelegramReply | null> {
     try {
-      const answer = await call('sendMessage', { chat_id: chatId, text, ...extra });
+      const answer = await apiFor(deps.link(), 'sendMessage', { chat_id: chatId, text: mobileText(text), ...extra }, undefined, guard);
       if (!answer.ok) deps.log(`telegram: Telegram refused a message (${answer.error_code ?? 'no code'})`);
       return answer;
     } catch (error) {
-      deps.log(`telegram: could not reach Telegram to send a message: ${error instanceof Error ? error.message : String(error)}`);
+      deps.log('telegram: could not reach Telegram to send a message');
       return null;
     }
   }
@@ -261,7 +307,7 @@ export function createTelegram(deps: TelegramDeps) {
   }
 
   function chatLabel(chat: RemoteChat, number: number): string {
-    const title = deps.details() ? chat.title.replace(/\s+/g, ' ').trim().slice(0, 60) : '';
+    const title = deps.details() ? mobileText(chat.title).replace(/\s+/g, ' ').trim().slice(0, 60) : '';
     const state = chat.approval ? 'waits for your approval' : chat.working || chat.held ? 'working' : chat.paused ? 'Paused' : 'Idle';
     return `${title ? `${number}. ${title}` : deps.text('Chat {0}', [number])} · ${deps.text(state)}${chat.automation ? ` · ${chat.automation}` : ''}`;
   }
@@ -270,8 +316,21 @@ export function createTelegram(deps: TelegramDeps) {
     return `${deps.text('Settings')} → ${deps.text('Phone notifications')}: ${deps.text('Turn on {0}', [deps.text('Include chat names and answers')])}`;
   }
 
+  if (deps.mobile) mobileMenu = createMobileMenu({
+    backend: deps.mobile, topics, link: deps.link, details: deps.details, text: deps.text, chats: ownChats,
+    button: (label, mobile, thread) => chatButton(label, { mobile, thread }), reply, api: (method, params, guard) => apiFor(deps.link(), method, params, undefined, guard),
+    act: (action, id, thread, turnId) => actOn(deps.link()!.chatId, action, '/' + action, id, thread, turnId),
+    answer: (chat, thread) => showAnswer(deps.link()!.chatId, chat, topics.binding(thread)?.number ?? 0, thread),
+    lastAnswer: deps.lastAnswer,
+    upload: deps.upload ? async (thread, name, bytes, current) => (await scheduleWrite(deps.link(), () =>
+      current() ? deps.upload!(thread, name, bytes, current) : Promise.resolve({ ok: false }))).ok : undefined
+  });
+
+  function mobileMenuButtons() {
+    return mobileMenu && topics.enabled() ? [[mobileMenu.newButton(), mobileMenu.navButton()]] : [];
+  }
   function chatMenuButton() {
-    return { reply_markup: { inline_keyboard: [[chatButton(deps.text('Chats'), { page: 0 })], ...(deps.topicStore ? [[chatButton(deps.text('Topics'), { page: -1 })]] : [])] } };
+    return { reply_markup: { inline_keyboard: [[chatButton(deps.text('Chats'), { page: 0 })], ...(deps.topicStore ? [[chatButton(deps.text('Topics'), { page: -1 })]] : []), ...mobileMenuButtons()] } };
   }
 
   async function showChats(chatId: number, page = 0): Promise<void> {
@@ -280,7 +339,7 @@ export function createTelegram(deps: TelegramDeps) {
     const summary = await deps.status(false);
     if (deps.link() !== link) return;
     if (!chats.length) {
-      await reply(chatId, summary + '\n\n' + deps.text('No chats available.'));
+      await reply(chatId, summary + '\n\n' + deps.text('No chats available.'), mobileMenuButtons().length ? { reply_markup: { inline_keyboard: mobileMenuButtons() } } : {});
       return;
     }
     const last = Math.ceil(chats.length / PAGE_SIZE) - 1;
@@ -293,11 +352,13 @@ export function createTelegram(deps: TelegramDeps) {
       chatButton(deps.text('Refresh'), { page: current }),
       ...(current < last ? [chatButton(deps.text('Next'), { page: current + 1 })] : [])
     ]);
+    if (mobileMenu && topics.enabled()) keyboard.push(...mobileMenuButtons() as typeof keyboard);
     await reply(chatId, `${summary}\n\n${deps.text('Chats')} (${current + 1}/${last + 1})\n${deps.text('Choose a chat below. Use /chats to refresh the list.')}${deps.details() ? '' : '\n' + detailsHint()}`,
       { reply_markup: { inline_keyboard: keyboard } });
   }
 
   async function showChat(chatId: number, chat: RemoteChat, number: number, write = false, thread?: number): Promise<void> {
+    if (thread !== undefined && mobileMenu) { await mobileMenu.handle({ kind: 'home' }, thread); return; }
     const button = (label: TelegramText, action: 'write' | 'answer' | ChatAction) => chatButton(deps.text(label), { sessionId: chat.sessionId, action, number, thread });
     const controls = write ? [] : [
       ...(chat.working || chat.held ? [button('Stop', 'stop')] : []),
@@ -319,7 +380,7 @@ export function createTelegram(deps: TelegramDeps) {
       deps.log('telegram: ignored a message that is not a private message from a person');
       return;
     }
-    const text = (message.text ?? '').trim();
+    const text = (message.text ?? message.caption ?? '').trim();
     const [command = '', argument = ''] = text.split(/\s+/, 2);
     const name = command.replace(/@\w+$/, '').toLowerCase();
     if (!link || link.userId !== from.id || link.chatId !== message.chat.id) {
@@ -353,11 +414,17 @@ export function createTelegram(deps: TelegramDeps) {
       return;
     }
     if (deps.now() - message.date * 1000 > STALE_MS) {
-      deps.log(`telegram: did not answer ${name.startsWith('/') ? name : 'a message'} sent while the app could not answer`);
+      deps.log('telegram: did not answer a message sent while the app could not answer');
       return;
     }
-    if (!text) return; // Topic lifecycle events and unsupported media are not instructions.
     const thread = topicThread(message);
+    const media = !!(message.document || message.photo);
+    if (!text && !media) return; // Topic lifecycle events are not instructions.
+    if (thread !== undefined && mobileMenu && deps.mobile) {
+      await handleMobileMessage(message, thread, text, name, media, link);
+      return;
+    }
+    if (!text) return;
     if (thread !== undefined) {
       const sessionId = topics.session(thread);
       const chats = await ownChats();
@@ -376,6 +443,10 @@ export function createTelegram(deps: TelegramDeps) {
         if (deps.link() !== link) return;
         await reply(message.chat.id, deps.text(STEER_TEXTS[result]), threadExtra(thread));
       } else await reply(message.chat.id, deps.text('Write directly here to send an instruction. /status shows controls; /answer shows the last answer.'), threadExtra(thread));
+      return;
+    }
+    if (name === '/new' && mobileMenu && topics.enabled()) {
+      await mobileMenu.handle({ kind: 'projects' });
       return;
     }
     if (name === '/topics') {
@@ -410,8 +481,55 @@ export function createTelegram(deps: TelegramDeps) {
     }
   }
 
+  async function handleMobileMessage(message: NonNullable<Update['message']>, thread: number, text: string, name: string, media: boolean, link: TelegramLink) {
+    const row = topics.binding(thread);
+    const extra = { ...threadExtra(thread), disable_notification: true };
+    const say = (source: TelegramText) => reply(link.chatId, deps.text(source), extra);
+    if (!row) { await say('This topic is not linked to an available chat. Use /chats in General.'); return; }
+    const chat = (await ownChats()).find(c => c.sessionId === row.sessionId);
+    const current = () => alive && deps.link() === link && topics.binding(thread)?.sessionId === row.sessionId;
+    if (!current()) return;
+    if (!chat && !row.draft) { await say('That chat cannot take messages from here.'); return; }
+    if (!media && name.startsWith('/')) {
+      const action: ChatAction | null = name === '/stop' ? 'stop' : name === '/pause' ? 'pause' : name === '/resume' ? 'resume' : null;
+      if (action && chat) await actOn(link.chatId, action, name, chat.sessionId, thread);
+      else {
+        const pages: Record<string, MobileAction> = { '/status': { kind: 'home' }, '/help': { kind: 'home' }, '/start': { kind: 'home' },
+          '/chats': { kind: 'nav' }, '/new': { kind: 'projects' }, '/answer': { kind: 'answer' }, '/plan': { kind: 'plan' },
+          '/model': { kind: 'models' }, '/files': { kind: 'files' } };
+        if (!await mobileMenu!.handle(pages[name] ?? { kind: 'home' }, thread)) await say('Open /status for controls, or use the pinned panel.');
+      }
+      return;
+    }
+    if (!deps.mobile!.allowed()) { await say(STEER_TEXTS.off); return; }
+    if (message.message_id <= (row.lastInbound ?? 0)) {
+      if (row.lastInbound === message.message_id && row.lastResult === 'claimed') await say('Message admission is uncertain. Check CoS before resending.');
+      return;
+    }
+    if (!chat && row.draft?.submitted) { await say('Chat is opening. Refresh its status before sending more.'); return; }
+    const file = media ? extractTelegramFile(message) : null;
+    if (media && (!file || message.media_group_id || !deps.download)) { await say('Attach one document or photo at a time (up to 20 MB).'); return; }
+    if (!selectionAvailable(deps.mobile!.models(), row.selection ?? null)) { await say('Selected model is no longer available.'); return; }
+    const claim = await topics.claim(thread, message.message_id, !chat);
+    if (!current()) return;
+    if (claim !== 'ok') {
+      if (claim !== 'duplicate') await say('Chat is opening. Refresh its status before sending more.');
+      return;
+    }
+    const result = await deps.mobile!.send({ sessionId: row.sessionId, opening: !chat, projectId: row.draft?.projectId ?? null,
+      inputId: chat ? mobileInputId(link, message.message_id) : row.sessionId, text: text || deps.text('See attached file.'),
+      selection: row.selection ?? null, ...(file ? { file } : {}), messageTime: Math.min(deps.now(), message.date * 1000) },
+      current, file => deps.download!(file, current)).catch(() => 'failed' as const);
+    if (!current()) return;
+    await topics.finishClaim(thread, message.message_id, result, !chat && ['off', 'model', 'file', 'project'].includes(result));
+    const messages: Record<MobileResult, TelegramText> = { ...STEER_TEXTS, failed: 'Message admission is uncertain. Check CoS before resending.',
+      duplicate: 'This message was already handled.', model: 'Selected model is no longer available.',
+      file: 'File could not be downloaded or staged. Send it again.', project: 'Project is no longer available.' };
+    if (current()) await say(messages[result]);
+  }
+
   /** `/stop`, `/pause`, `/resume`: the chat replied to, else the only one it can mean. */
-  async function actOn(chatId: number, action: ChatAction, name: string, about: string | undefined, thread?: number): Promise<void> {
+  async function actOn(chatId: number, action: ChatAction, name: string, about: string | undefined, thread?: number, expectedTurn?: string): Promise<void> {
     const link = deps.link();
     let sessionId = about;
     if (!sessionId) {
@@ -425,7 +543,8 @@ export function createTelegram(deps: TelegramDeps) {
       }
       sessionId = candidates[0]!.sessionId;
     }
-    const result = await deps.act(action, sessionId).catch(() => 'failed' as const);
+    if (!alive || deps.link() !== link || (thread !== undefined && topics.session(thread) !== sessionId)) return;
+    const result = await (expectedTurn === undefined ? deps.act(action, sessionId) : deps.act(action, sessionId, expectedTurn)).catch(() => 'failed' as const);
     if (deps.link() !== link) return;
     deps.log(`telegram: ${name} for chat ${sessionId}: ${result}`);
     const sent = await reply(chatId, deps.text(result === 'failed' ? 'Could not do that. Open the chat in Chat On Steroids.'
@@ -441,7 +560,7 @@ export function createTelegram(deps: TelegramDeps) {
       await reply(chatId, deps.text('Could not enable topics. Enable Topics for your bot in @BotFather and try /topics again.'));
       return;
     }
-    await reply(chatId, deps.text('Native topics are enabled. Open a chat in the sidebar, or use /chats. Send /topics off to stop synchronization.'));
+    await reply(chatId, deps.text('Native topics are enabled. Open a chat in the sidebar, or use /chats. Send /topics off to stop synchronization.'), mobileMenu ? { reply_markup: { inline_keyboard: mobileMenuButtons() } } : {});
     await syncTopics(true, all);
   }
 
@@ -452,23 +571,24 @@ export function createTelegram(deps: TelegramDeps) {
       await reply(chatId, detailsHint(), extra);
       return;
     }
-    const text = await deps.lastAnswer(chat.sessionId).catch(() => undefined);
+    const raw = await deps.lastAnswer(chat.sessionId).catch(() => undefined);
+    const text = typeof raw === 'string' ? mobileText(raw) : raw;
     if (!deps.details() || deps.link() !== link || (thread !== undefined && topics.session(thread) !== chat.sessionId)) return;
     if (text === undefined) {
       await reply(chatId, deps.text('Could not do that. Open the chat in Chat On Steroids.'), extra);
       return;
     }
     if (thread !== undefined && text?.trim()) {
-      const parts = topicAnswerParts(text);
+      const parts = topicAnswerParts(mobileInlineAnswer(text, deps.text('Answer is longer. Open Files to export the full recorded text.')));
       for (let i = 0; i < parts.length; i++) {
         if (i) await deps.sleep(1100, new AbortController().signal);
         if (!deps.details() || deps.link() !== link || topics.session(thread) !== chat.sessionId) return;
-        if (!(await reply(chatId, parts[i]!, extra))?.ok) return;
+        if (!(await reply(chatId, parts[i]!, extra, () => deps.link() === link && deps.details() && topics.session(thread) === chat.sessionId))?.ok) return;
       }
       return;
     }
     const preview = (text ?? '').slice(0, 3000).replace(/[\uD800-\uDBFF]$/u, '') + ((text?.length ?? 0) > 3000 ? '\n…' : '');
-    const sent = await reply(chatId, `${chatLabel(chat, number)}\n\n${preview || deps.text('No recorded answer yet.')}`, extra);
+    const sent = await reply(chatId, `${chatLabel(chat, number)}\n\n${preview || deps.text('No recorded answer yet.')}`, extra, () => deps.link() === link && deps.details());
     if (thread === undefined) remember(sent, chat.sessionId);
   }
 
@@ -480,6 +600,14 @@ export function createTelegram(deps: TelegramDeps) {
       return;
     }
     const thread = topicThread(query.message!);
+    if (query.data?.startsWith('mobile:') && mobileMenu) {
+      const kind = query.data.slice(7) as typeof MOBILE_PAGES[number];
+      if (!MOBILE_PAGES.includes(kind)) return;
+      await answer('');
+      if (deps.link() !== link || !alive) return;
+      if (!await mobileMenu.handle({ kind }, thread, query.message!.message_id)) await reply(link.chatId, deps.text('That chat cannot take messages from here.'), threadExtra(thread));
+      return;
+    }
     if (query.data?.startsWith('chat:')) {
       const id = query.data.slice(5);
       const target = chatButtons.get(id);
@@ -488,6 +616,16 @@ export function createTelegram(deps: TelegramDeps) {
         return;
       }
       await answer('');
+      if (deps.link() !== link || !alive) return;
+      if ('mobile' in target) {
+        if (target.thread !== thread || !mobileMenu || deps.link() !== link) return;
+        // A duplicate project click reuses the same reservation; all other mutations are one-shot.
+        if (target.mobile.kind !== 'new') chatButtons.delete(id);
+        if (!await mobileMenu.handle(target.mobile, thread, query.message!.message_id, id)) {
+          await reply(link.chatId, deps.text('That chat cannot take messages from here.'), threadExtra(thread));
+        }
+        return;
+      }
       if ('page' in target) {
         if (thread !== undefined) {
           await reply(link.chatId, deps.text('Use /topics in General to enable native chat topics.'), threadExtra(thread));
@@ -526,6 +664,7 @@ export function createTelegram(deps: TelegramDeps) {
       await answer(deps.text('Already answered.'));
       return;
     }
+    if (deps.link() !== link || !alive) return;
     const result = await deps.deny(target.sessionId, target.cardId).catch(() => 'failed' as const);
     buttons.delete(query.data!.slice(5));
     deps.log(`telegram: Deny pressed for an approval in chat ${target.sessionId}: ${result}`);
@@ -563,7 +702,7 @@ export function createTelegram(deps: TelegramDeps) {
           await deps.sleep(CONFLICT_RETRY_MS, signal).catch(() => undefined);
           continue;
         }
-        const wait = RETRY_MS[Math.min(failures++, RETRY_MS.length - 1)]!;
+        const wait = answer.error_code === 429 ? 1000 * Math.max(1, Math.min(3600, answer.parameters?.retry_after ?? 30)) : RETRY_MS[Math.min(failures++, RETRY_MS.length - 1)]!;
         deps.log(`telegram: Telegram answered an error (${answer.error_code ?? 'no code'}); trying again`);
         await deps.sleep(wait, signal).catch(() => undefined);
         continue;
@@ -574,12 +713,13 @@ export function createTelegram(deps: TelegramDeps) {
       const updates = Array.isArray(answer.result) ? answer.result as Update[] : [];
       for (const update of updates) {
         if (signal.aborted) return;
+        if (update.update_id < offset) continue;
         offset = Math.max(offset, update.update_id + 1);
         try {
           if (update.message) await handleMessage(update.message);
           else if (update.callback_query) await handleButton(update.callback_query);
-        } catch (error) {
-          deps.log(`telegram: could not handle a message: ${error instanceof Error ? error.message : String(error)}`);
+        } catch {
+          deps.log('telegram: could not handle a message');
         }
       }
       if (!signal.aborted) {
@@ -616,12 +756,13 @@ export function createTelegram(deps: TelegramDeps) {
     },
     /** At app start: a linked bot listens again. */
     start(): void {
+      alive = true;
       if (deps.link()) { state = 'linked'; startLoop(); }
     },
-    stop: stopLoop,
+    stop: () => { alive = false; stopLoop(); },
     mirrorCompleted,
     sessionChanged(ids: readonly string[]): void {
-      if (!topics.enabled() || state !== 'linked') return;
+      if (!alive || !topics.enabled() || state !== 'linked') return;
       void syncTopics().catch(() => deps.log('telegram: topic synchronization failed'));
       void mirrorCompleted(ids);
     },
@@ -630,6 +771,7 @@ export function createTelegram(deps: TelegramDeps) {
      * saved the token; a token Telegram refuses throws a sentence for the window.
      */
     async connect(): Promise<TelegramView> {
+      alive = true;
       let me: TelegramReply;
       try { me = await call('getMe', {}); } catch {
         throw new Error('Telegram could not be reached. Check the connection and try again.');
@@ -663,6 +805,7 @@ export function createTelegram(deps: TelegramDeps) {
     /** Forgets the link (the caller removes the token) and stops listening. */
     async disconnect(): Promise<void> {
       stopLoop();
+      alive = false;
       pairing = null;
       buttons.clear();
       notices.clear();
@@ -678,7 +821,7 @@ export function createTelegram(deps: TelegramDeps) {
      */
     async send(text: string, about?: { sessionId?: string; cardId?: string }): Promise<boolean> {
       const link = deps.link();
-      if (!link) return false;
+      if (!link || !alive) return false;
       let thread: number | undefined;
       if (about?.sessionId && topics.enabled()) {
         const chat = (await ownChats()).find(row => row.sessionId === about.sessionId);

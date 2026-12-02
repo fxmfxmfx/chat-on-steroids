@@ -1,8 +1,12 @@
 import type { TelegramLink, TelegramReply } from './telegram.js';
+import { createHash, randomInt } from 'node:crypto';
+import { mobileText, mobileInlineAnswer, mobileDraftText, validMobileSelection, type MobileSelection, type MobileResult } from './telegram-mobile.js';
 import type { StatusChat } from './telegram-status.js';
 
 type TopicChat = StatusChat & { sessionId: string; paused?: boolean };
-type Binding = { sessionId: string; thread: number | null; number: number; name: string; answerThrough: number; lastAnswerId?: string };
+type Draft = { projectId: string | null; submitted: boolean };
+type MirrorReceipt = { end: number; id: string; hash: string; part: number; phase: 'ready' | 'inflight' };
+type Binding = { sessionId: string; thread: number | null; number: number; name: string; answerThrough: number; lastAnswerId?: string; draft?: Draft; selection?: MobileSelection | null; lastInbound?: number; lastResult?: MobileResult | 'claimed'; panelId?: number; mirror?: MirrorReceipt };
 type TopicState = { scope: string; enabled: boolean; rows: Binding[] };
 type Store = { initial: unknown; save(state: TopicState): Promise<void> };
 const scopeOf = (link: TelegramLink) => JSON.stringify([link.botName, link.userId, link.chatId, link.linkedAt]);
@@ -35,6 +39,12 @@ function readState(raw: unknown): TopicState | null {
       sessions.has(row.sessionId) || numbers.has(row.number) || (row.thread !== null && threads.has(row.thread))) return null;
     sessions.add(row.sessionId); numbers.add(row.number);
     if (row.thread !== null) threads.add(row.thread);
+    if (row.draft && (typeof row.draft.submitted !== 'boolean' || (row.draft.projectId !== null && !/^[0-9a-f-]{36}$/.test(row.draft.projectId)))) return null;
+    if (row.selection != null && !validMobileSelection(row.selection)) return null;
+    if (row.lastInbound !== undefined && (!Number.isSafeInteger(row.lastInbound) || row.lastInbound <= 0)) return null;
+    if (row.panelId !== undefined && (!Number.isSafeInteger(row.panelId) || row.panelId <= 0)) return null;
+    if (row.mirror && (!Number.isFinite(row.mirror.end) || typeof row.mirror.id !== 'string' || typeof row.mirror.hash !== 'string' ||
+      !Number.isSafeInteger(row.mirror.part) || row.mirror.part < 0 || !['ready', 'inflight'].includes(row.mirror.phase))) return null;
     rows.push({ ...row, answerThrough: Number.isFinite(row.answerThrough) && row.answerThrough >= 0 ? row.answerThrough : 0 });
   }
   return { scope: state.scope, enabled: state.enabled, rows };
@@ -46,17 +56,24 @@ function readState(raw: unknown): TopicState | null {
 export function createTelegramTopics(deps: {
   store?: Store;
   link(): TelegramLink | null;
-  api(method: string, params: Record<string, unknown>, link: TelegramLink): Promise<TelegramReply>;
+  api(method: string, params: Record<string, unknown>, link: TelegramLink, guard?: () => boolean): Promise<TelegramReply>;
   details(): boolean;
   anonymous(number: number): string;
   log(line: string): void;
   now(): number;
   sleep(ms: number): Promise<void>;
+  overflowHint?(): string;
+  onCreated?(chat: TopicChat, thread: number): Promise<number | undefined>;
 }) {
   let state = readState(deps.store?.initial);
+  const unreadable = deps.store?.initial != null && !state;
+  if (unreadable) deps.log('telegram: saved topic bindings are unreadable; refusing to replace them');
   let tail = Promise.resolve();
   let retryAt = 0;
   let lastMirrorSendAt = -Infinity;
+  const drafts = new Map<number, { turnId: string; id: number; text: string; at: number }>();
+  let draftSupported = true;
+  const previewAt = new Map<number, number>();
   function serialize<T>(fn: () => Promise<T>): Promise<T> {
     const result = tail.then(fn);
     tail = result.then(() => undefined, () => undefined);
@@ -73,13 +90,13 @@ export function createTelegramTopics(deps: {
   }
   function title(chat: TopicChat, number: number) {
     const status = chat.approval ? '🟡' : chat.working || chat.held ? '🟢' : chat.paused ? '⏸' : '⚪';
-    const name = deps.details() ? chat.title.replace(/\s+/g, ' ').trim() : '';
+    const name = deps.details() ? mobileText(chat.title).replace(/\s+/g, ' ').trim() : '';
     return `${status} ${name || deps.anonymous(number)}`.slice(0, 120).replace(/[\uD800-\uDBFF]$/u, '');
   }
-  async function request(method: string, params: Record<string, unknown>, link: TelegramLink) {
+  async function request(method: string, params: Record<string, unknown>, link: TelegramLink, guard?: () => boolean) {
     if (deps.link() !== link || deps.now() < retryAt) return null;
     try {
-      const answer = await deps.api(method, params, link);
+      const answer = await deps.api(method, params, link, guard);
       if (answer.error_code === 429) {
         const seconds = answer.parameters?.retry_after;
         retryAt = deps.now() + Math.max(1000, (typeof seconds === 'number' && Number.isFinite(seconds) ? seconds : 30) * 1000);
@@ -87,15 +104,21 @@ export function createTelegramTopics(deps: {
       return answer;
     } catch { return null; }
   }
-  async function ensure(chat: TopicChat, link: TelegramLink): Promise<number | undefined> {
+  async function ensure(chat: TopicChat, link: TelegramLink, draft?: Draft): Promise<number | undefined> {
     const active = current(link);
     if (!active?.enabled || deps.link() !== link || chat.own === false || chat.available === false) return;
     const old = active.rows.find(row => row.sessionId === chat.sessionId);
     if (old) {
       if (old.thread === null) return;
+      if (old.draft && !draft) {
+        const updated = { ...old }; delete updated.draft;
+        await save({ ...active, rows: active.rows.map(row => row === old ? updated : row) }, link);
+        return ensure(chat, link);
+      }
+      const detailed = deps.details();
       const name = title(chat, old.number);
       if (old.name !== name) {
-        const answer = await request('editForumTopic', { chat_id: link.chatId, message_thread_id: old.thread, name }, link);
+        const answer = await request('editForumTopic', { chat_id: link.chatId, message_thread_id: old.thread, name }, link, () => !detailed || deps.details());
         if (answer?.ok || (answer?.error_code === 400 && /TOPIC_NOT_MODIFIED|not modified/i.test(answer.description ?? ''))) {
           await save({ ...active, rows: active.rows.map(row => row === old ? { ...row, name } : row) }, link);
         } else if (missingTopic(answer)) {
@@ -107,13 +130,21 @@ export function createTelegramTopics(deps: {
     }
     if (deps.now() < retryAt) return;
     const number = active.rows.reduce((max, row) => Math.max(max, row.number), 0) + 1;
-    const pending: Binding = { sessionId: chat.sessionId, thread: null, number, name: title(chat, number), answerThrough: Math.max(chat.completedEnd ?? 0, deps.now()) };
+    const detailed = deps.details();
+    const pending: Binding = { sessionId: chat.sessionId, thread: null, number, ...(draft ? { draft } : {}), name: title(chat, number), answerThrough: Math.max(chat.completedEnd ?? 0, deps.now()) };
     const next = { ...active, rows: [...active.rows, pending] };
     await save(next, link);
-    const answer = await request('createForumTopic', { chat_id: link.chatId, name: pending.name }, link);
+    const answer = await request('createForumTopic', { chat_id: link.chatId, name: pending.name }, link, () => !detailed || deps.details());
     const thread = (answer?.result as { message_thread_id?: unknown } | undefined)?.message_thread_id;
     if (answer?.ok && validThread(thread) && !active.rows.some(row => row.thread === thread)) {
       await save({ ...next, rows: [...active.rows, { ...pending, thread }] }, link);
+      if (!draft && deps.onCreated) {
+        const panelId = await deps.onCreated(chat, thread).catch(() => undefined);
+        if (panelId !== undefined && deps.link() === link) {
+          const saved = current(link)!;
+          await save({ ...saved, rows: saved.rows.map(row => row.thread === thread ? { ...row, panelId } : row) }, link);
+        }
+      }
       return thread;
     }
     // Explicit client errors mean nothing was created. Network/5xx/malformed success is ambiguous.
@@ -124,6 +155,68 @@ export function createTelegramTopics(deps: {
   }
   return {
     enabled: () => !!current()?.enabled,
+    binding(thread: number): Binding | undefined {
+      const row = current()?.enabled ? current()?.rows.find(row => row.thread === thread) : undefined;
+      return row ? structuredClone(row) : undefined;
+    },
+    recordPanel: (thread: number, panelId: number) => serialize(async () => {
+      const link = deps.link(), active = current(link);
+      if (!link || !active?.enabled || !Number.isSafeInteger(panelId) || panelId <= 0) return;
+      const row = active.rows.find(item => item.thread === thread);
+      if (row && row.panelId !== panelId) await save({ ...active, rows: active.rows.map(item => item === row ? { ...row, panelId } : item) }, link);
+    }),
+    pending: () => current()?.enabled ? current()!.rows.filter(row => row.draft && row.thread !== null).map(row => structuredClone(row)) : [],
+    createDraft: (id: string, projectId: string | null, title: string) => serialize(async () => {
+      const link = deps.link(), active = current(link);
+      if (!link || !active?.enabled) return;
+      const prior = active.rows.find(row => row.sessionId === id);
+      if (prior) return prior.thread ?? undefined;
+      if (active.rows.filter(row => row.draft && !row.draft.submitted).length >= 20) return;
+      return ensure({ sessionId: id, title, working: false, approval: false, automation: null }, link, { projectId, submitted: false });
+    }),
+    select: (thread: number, selection: MobileSelection | null) => serialize(async () => {
+      const link = deps.link(), active = current(link);
+      const row = active?.rows.find(item => item.thread === thread);
+      if (!link || !active?.enabled || !row) return false;
+      await save({ ...active, rows: active.rows.map(item => item === row ? { ...item, selection } : item) }, link);
+      return true;
+    }),
+    claim: (thread: number, messageId: number, opening: boolean) => serialize(async () => {
+      const link = deps.link(), active = current(link), row = active?.rows.find(item => item.thread === thread);
+      if (!link || !active?.enabled || !row || !Number.isSafeInteger(messageId) || messageId <= 0) return 'invalid' as const;
+      if (messageId <= (row.lastInbound ?? 0)) return 'duplicate' as const;
+      if (opening && (!row.draft || row.draft.submitted)) return 'opening' as const;
+      const next: Binding = { ...row, lastInbound: messageId, lastResult: 'claimed',
+        ...(opening && row.draft ? { draft: { ...row.draft, submitted: true } } : {}) };
+      await save({ ...active, rows: active.rows.map(item => item === row ? next : item) }, link);
+      return 'ok' as const;
+    }),
+    finishClaim: (thread: number, messageId: number, result: MobileResult, release: boolean) => serialize(async () => {
+      const link = deps.link(), active = current(link), row = active?.rows.find(item => item.thread === thread);
+      if (!link || !active?.enabled || !row || row.lastInbound !== messageId) return;
+      await save({ ...active, rows: active.rows.map(item => item === row ? { ...row, lastResult: result,
+        ...(release && row.draft ? { draft: { ...row.draft, submitted: false } } : {}) } : item) }, link);
+    }),
+    preview: (chat: TopicChat, read: (id: string) => Promise<{ turnId: string; text: string } | null>) => serialize(async () => {
+      const link = deps.link(), active = current(link), row = active?.rows.find(item => item.sessionId === chat.sessionId);
+      if (!link || !active?.enabled || !row || row.thread === null || !deps.details() || !draftSupported ||
+          chat.own === false || chat.available === false || deps.now() < retryAt) return;
+      if (!chat.working || chat.approval) { drafts.delete(row.thread); previewAt.delete(row.thread); return; }
+      const previous = drafts.get(row.thread);
+      if (deps.now() - (previewAt.get(row.thread) ?? -Infinity) < 2500) return;
+      previewAt.set(row.thread, deps.now());
+      const partial = await read(chat.sessionId);
+      if (!partial || deps.link() !== link || !deps.details()) return;
+      const text = mobileDraftText(partial.text).slice(0, 3900).replace(/[\uD800-\uDBFF]$/u, '');
+      if (previous?.turnId === partial.turnId && previous.text === text && deps.now() - previous.at < 20_000) return;
+      const id = previous?.turnId === partial.turnId ? previous.id : randomInt(1, 2147483647);
+      const response = await request('sendMessageDraft', { chat_id: link.chatId, message_thread_id: row.thread, draft_id: id, text }, link, deps.details);
+      if (response?.ok) drafts.set(row.thread, { turnId: partial.turnId, id, text, at: deps.now() });
+      else if (response?.error_code === 404 || response?.error_code === 400 && /method not found|method is not available/i.test(response.description ?? '')) {
+        draftSupported = false;
+        deps.log('telegram: streaming drafts are not supported by this Bot API');
+      }
+    }),
     session(thread: number): string | undefined {
       return current()?.enabled ? current()?.rows.find(row => row.thread === thread)?.sessionId : undefined;
     },
@@ -141,36 +234,69 @@ export function createTelegramTopics(deps: {
     }),
     mirror: (chat: TopicChat, read: (id: string, end: number) => Promise<{ id: string; text: string } | null>) => serialize(async () => {
       const link = deps.link(), active = current(link);
-      const row = active?.rows.find(item => item.sessionId === chat.sessionId);
+      let row = active?.rows.find(item => item.sessionId === chat.sessionId);
       const end = chat.completedEnd ?? 0;
       if (!link || !active?.enabled || !row || row.thread === null || chat.own === false || chat.available === false ||
           end <= row.answerThrough || deps.now() < retryAt) return;
-      const answer = deps.details() ? await read(chat.sessionId, end) : null;
-      if (deps.link() !== link) return;
-      if (deps.details() && !answer) return; // The final may still be arriving; the next session change or poll retries.
-      const id = answer?.id;
-      // Claim before sending. Telegram sendMessage has no idempotency key. A crash or uncertain
-      // response must not replay a possibly delivered answer; /answer provides explicit recovery.
-      const next = { ...active, rows: active.rows.map(item => item === row
-        ? { ...item, answerThrough: end, ...(id ? { lastAnswerId: id } : {}) } : item) };
-      await save(next, link);
-      if (!answer || id === row.lastAnswerId || !deps.details()) return;
-      for (const part of topicAnswerParts(answer.text)) {
+      const thread = row.thread;
+      // All mutations share this writer. Persist each exact part before the HTTP call and
+      // advance only on a Telegram success receipt. A definitive 429 is safe to retry.
+      async function change(patch: Partial<Binding>, clear = false) {
+        const previous = current(link)!;
+        const updated: Binding = { ...row!, ...patch };
+        if (clear) delete updated.mirror;
+        await save({ ...previous, rows: previous.rows.map(item => item.sessionId === updated.sessionId ? updated : item) }, link!);
+        row = updated;
+      }
+      if (row.mirror?.phase === 'inflight') {
+        // A crash between Send and its receipt is ambiguous; do not replay this answer.
+        await change({ answerThrough: row.mirror.end, lastAnswerId: row.mirror.id }, true);
+        deps.log('telegram: answer mirror incomplete; use /answer to retrieve it again');
+        if (end <= row.answerThrough) return;
+      }
+      if (!deps.details()) { await change({ answerThrough: end }, true); return; }
+      const answer = await read(chat.sessionId, end);
+      if (!answer || deps.link() !== link || !deps.details()) return;
+      const id = answer.id;
+      if (id === row.lastAnswerId) { await change({ answerThrough: end }, true); return; }
+      const content = mobileInlineAnswer(answer.text, deps.overflowHint?.() ?? '');
+      const hash = createHash('sha256').update(content).digest('hex');
+      const parts = topicAnswerParts(content);
+      const existing = row.mirror;
+      if (existing && existing.end === end && (existing.id !== id || existing.hash !== hash || existing.part > parts.length)) {
+        await change({ answerThrough: end, lastAnswerId: id }, true);
+        deps.log('telegram: answer changed during delivery; use /answer to retrieve it again');
+        return;
+      }
+      const start = existing?.end === end ? existing.part : 0;
+      for (let i = start; i < parts.length; i++) {
         const delay = 1100 - (deps.now() - lastMirrorSendAt);
         if (delay > 0) await deps.sleep(delay);
         if (deps.link() !== link || !deps.details()) return;
+        const receipt: MirrorReceipt = { end, id, hash, part: i, phase: 'inflight' };
+        await change({ mirror: receipt });
         lastMirrorSendAt = deps.now();
-        const sent = await request('sendMessage', { chat_id: link.chatId, message_thread_id: row.thread, text: part, disable_notification: true }, link);
-        if (!sent?.ok) {
-          if (missingTopic(sent) && deps.link() === link) await save({ ...next, rows: next.rows.filter(item => item.thread !== row.thread) }, link);
+        const sent = await request('sendMessage', { chat_id: link.chatId, message_thread_id: thread, text: parts[i]!, disable_notification: true }, link, deps.details);
+        if (deps.link() !== link) return;
+        if (sent?.ok) {
+          await change({ mirror: { ...receipt, part: i + 1, phase: 'ready' } });
+        } else if (sent?.error_code === 429) {
+          await change({ mirror: { ...receipt, phase: 'ready' } });
+          return;
+        } else {
+          if (missingTopic(sent)) {
+            const previous = current(link)!;
+            await save({ ...previous, rows: previous.rows.filter(item => item.thread !== thread) }, link);
+          } else await change({ answerThrough: end, lastAnswerId: id }, true);
           deps.log('telegram: answer mirror incomplete; use /answer to retrieve it again');
           return;
         }
       }
+      await change({ answerThrough: end, lastAnswerId: id }, true);
     }),
     activate: () => serialize(async () => {
       const link = deps.link();
-      if (!link || !deps.store) return false;
+      if (!link || !deps.store || unreadable) return false;
       const answer = await request('setMySettings', { has_topics_enabled: true, has_topic_sidebar: true }, link);
       // Older API deployments can still use topics enabled via BotFather.
       if (!answer?.ok) {
@@ -179,7 +305,7 @@ export function createTelegramTopics(deps: {
       }
       const previous = current(link);
       await save({ scope: scopeOf(link), enabled: true, rows: (previous?.rows ?? []).map(row =>
-        previous?.enabled ? row : { ...row, answerThrough: Math.max(row.answerThrough, deps.now()) }) }, link);
+        previous?.enabled ? row : { ...row, mirror: undefined, answerThrough: Math.max(row.answerThrough, deps.now()) }) }, link);
       return true;
     }),
     disable: () => serialize(async () => {
@@ -194,13 +320,27 @@ export function createTelegramTopics(deps: {
       const link = deps.link();
       if (!link || !current(link)?.enabled) return;
       let changes = 0;
+      if (!deps.details()) {
+        for (const row of current(link)!.rows) {
+          if (changes >= limit || deps.now() < retryAt || deps.link() !== link || deps.details()) break;
+          if (row.thread === null || chats.some(chat => chat.sessionId === row.sessionId)) continue;
+          const anonymous = title({ sessionId: row.sessionId, title: '', working: false, approval: false, automation: null }, row.number);
+          if (row.name === anonymous) continue;
+          const result = await request('editForumTopic', { chat_id: link.chatId, message_thread_id: row.thread, name: anonymous }, link);
+          if (result?.ok || result?.error_code === 400 && /not modified/i.test(result.description ?? '')) {
+            const previous = current(link)!;
+            await save({ ...previous, rows: previous.rows.map(item => item.thread === row.thread ? { ...item, name: anonymous } : item) }, link);
+          }
+          changes++;
+        }
+      }
       // Existing titles (especially anonymization when details is switched off) precede new topics.
       const existing = new Set(current(link)?.rows.map(row => row.sessionId));
       const ordered = [...chats].sort((a, b) => Number(existing.has(b.sessionId)) - Number(existing.has(a.sessionId)));
       for (const chat of ordered) {
         if (deps.link() !== link || deps.now() < retryAt || changes >= limit) break;
         const old = current(link)?.rows.find(row => row.sessionId === chat.sessionId);
-        if (old ? old.thread === null || old.name === title(chat, old.number) : !all && !chat.working && !chat.held && !chat.approval && !chat.automation && !chat.paused) continue;
+        if (old ? old.thread === null || (!old.draft && old.name === title(chat, old.number)) : !all && !chat.working && !chat.held && !chat.approval && !chat.automation && !chat.paused) continue;
         changes++;
         await ensure(chat, link);
       }

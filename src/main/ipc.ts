@@ -818,20 +818,25 @@ export function personsMessage(entry: InputEntry): boolean {
     (entry.authoredSource ?? 'text') !== 'none';
 }
 
+// The mobile attachment staging path must preserve the same renderer's live drafts.
+const draftAttachments = new WeakMap<IpcMainInvokeEvent['sender'], Set<string>>();
+export function rendererRetainsDraftAttachment(owner: IpcMainInvokeEvent['sender'] | undefined, id: string): boolean {
+  return !!owner && draftAttachments.get(owner)?.has(id) === true;
+}
+
 export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall: () => void): void {
   registerWorkspaceTerminalIpc(getWindow);
   registerAgentOutputIpc(getWindow);
   registerDictationIpc(getWindow);
   // The renderer owns the live draft references; the outbox owns admitted input.
   // Look up the latest draft references at prune time, including after a native picker or SFTP wait.
-  const draftAttachments = new WeakMap<IpcMainInvokeEvent['sender'], Set<string>>();
   handle('sessions:retainDraftAttachments', async (payload, event) => {
     const { ids } = z.object({ ids: z.array(z.string().uuid()).max(20_000) }).strict().parse(payload);
     draftAttachments.set(event.sender, new Set(ids));
   });
   const attachmentRetention = async (event: IpcMainInvokeEvent) => {
     await listInputs(); // Load durable input before entering the staging lock.
-    return { has: (id: string) => outboxRetainsAttachment(id) || draftAttachments.get(event?.sender)?.has(id) === true };
+    return { has: (id: string) => outboxRetainsAttachment(id) || rendererRetainsDraftAttachment(event?.sender, id) };
   };
   const stageFiles = async (sources: AttachmentSource[], event: IpcMainInvokeEvent) =>
     stageInputAttachments(sources, await attachmentRetention(event));

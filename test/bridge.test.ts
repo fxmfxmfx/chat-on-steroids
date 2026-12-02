@@ -495,11 +495,12 @@ describe('browser workspace', () => {
     const envelope = { conversationId, key: 'a'.repeat(43) };
     const call = (action: string, fields: Record<string, unknown> = {}) =>
       request('POST', '/workspace', { body: { ...envelope, action, ...fields } });
-    expect((await call('state')).status).toBe(404);
-
     const previous = process.env.COS_BROWSER_WORKSPACE;
-    process.env.COS_BROWSER_WORKSPACE = '1';
     try {
+      // The test runner may itself have been launched from a background workspace.
+      delete process.env.COS_BROWSER_WORKSPACE;
+      expect((await call('state')).status).toBe(404);
+      process.env.COS_BROWSER_WORKSPACE = '1';
       const { initBrowserWorkspace } = await import('../src/main/browser-workspace.js');
       await initBrowserWorkspace(dir);
       expect((await call('state')).status).toBe(403);

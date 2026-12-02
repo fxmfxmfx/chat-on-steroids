@@ -2310,23 +2310,41 @@
     return { parentId, versioned: versioned || parentId !== 'root' };
   }
 
-  function shellTurnSource(fiber, section, turnId) {
+  const positionalShellKey = key => /^fallback-turn-\d+$/.test(key || '');
+
+  /** The search index is not the exchange's identity. Ignore anchors inside another
+   * exchange or authored prose; two native anchors cannot both own the search key. */
+  function shellSearchKey(section) {
+    const anchors = [...section.querySelectorAll('[data-content-search-turn-key]')].filter(node =>
+      node.closest('[data-turn-key]') === section &&
+      !node.closest(`${OWN_SURFACES},.markdown,[data-markdown-text-style],[data-content-search-unit-key],[contenteditable]`));
+    return anchors.length > 1 ? undefined : str(anchors[0]?.getAttribute('data-content-search-turn-key'));
+  }
+
+  function shellTurnOwner(fiber, section, turnId) {
     let entry = null, entryFiber = null;
     for (let at = fiber, up = 0; at && up < 16; up++, at = at.return) {
       if (Array.isArray(at.memoizedProps?.entry?.turn?.items)) { entry = at.memoizedProps.entry; entryFiber = at; break; }
     }
-    if (!entry || !str(entry.id) || entry.turn.items.length > MAX_TURN_ITEMS) return null;
+    if (!entry || !str(entry.id) || positionalShellKey(entry.id) || entry.turn.items.length > MAX_TURN_ITEMS) return null;
     if (entry.id !== turnId) {
-      // The search index can use the opening message id or a positional key
-      // instead of the exchange id. Prove the mounted exchange through its own
-      // stable key and typed entry; reject a conflicting search identity.
+      // #2362: the native key may be the opening message or an independent
+      // typed turnKey. The latter must agree with the committed row key when
+      // present; without that extra proof require both native DOM anchors.
       const nativeKey = str(section.getAttribute('data-turn-key'));
       const opening = entry.turn.items.find(item => item?.type === 'user-message');
       const openingId = str(opening?.messageId) || str(opening?.serverMessageId);
-      if (!nativeKey || /^fallback-turn-\d+$/.test(nativeKey) ||
-          (nativeKey !== entry.id && nativeKey !== openingId)) return null;
-      if (turnId && turnId !== nativeKey && !/^fallback-turn-\d+$/.test(turnId)) return null;
+      const rowKey = entryFiber.memoizedProps?.turnKey;
+      const typedMatch = nativeKey === entry.turnKey &&
+        (rowKey == null ? turnId === nativeKey : rowKey === nativeKey);
+      if (!nativeKey || positionalShellKey(nativeKey) ||
+          (nativeKey !== entry.id && nativeKey !== openingId && !typedMatch)) return null;
+      if (turnId && turnId !== nativeKey && !positionalShellKey(turnId)) return null;
     }
+    return { fiber, entry, entryFiber };
+  }
+
+  function shellTurnSource({ entry, entryFiber }, section, turnId) {
     const slotKey = turnId || entry.id;
     const place = shellQuestionPlace(entryFiber, entry, section);
     const messages = [], calls = [], slots = [], seen = new Set(), callSources = new Map(), executionIds = [], images = new Map(), generatedImages = [];
@@ -2511,6 +2529,7 @@
     const desiredThoughtStamps = new Map();
     const desiredImageStamps = new Map();
     const groups = [];
+    const nativeShellCounts = new Map();
     for (let at = 0; at < sections.length; at++) {
       const section = sections[at];
       if (section.matches?.(SEARCH_TURN_ANCHOR)) {
@@ -2522,10 +2541,14 @@
         groups.push({ turnId: id, sections: members, fiberSection: section, search: true });
         continue;
       }
-      const id = section.matches?.(SHELL_TURN) ? str(section.querySelector('[data-content-search-turn-key]')?.getAttribute('data-content-search-turn-key')) : str(section.getAttribute('data-turn-id'));
+      const isShell = section.matches?.(SHELL_TURN);
+      const nativeKey = isShell ? str(section.getAttribute('data-turn-key')) : null;
+      if (nativeKey && !positionalShellKey(nativeKey)) nativeShellCounts.set(nativeKey, (nativeShellCounts.get(nativeKey) || 0) + 1);
+      const id = isShell ? shellSearchKey(section) : str(section.getAttribute('data-turn-id'));
+      if (isShell && id === undefined) continue;
       const previous = groups[groups.length - 1];
-      if (id && previous && previous.turnId === id && !section.matches?.(SHELL_TURN) && !previous.fiberSection?.matches?.(SHELL_TURN)) previous.sections.push(section);
-      else groups.push({ turnId: id, sections: [section], fiberSection: section, search: false });
+      if (id && previous && previous.turnId === id && !isShell && !previous.isShell) previous.sections.push(section);
+      else groups.push({ turnId: id, sections: [section], fiberSection: section, search: false, isShell, nativeKey });
     }
     // Keep the latest user/assistant boundary even while reading older history.
     // Visible groups share the remaining slots; no additional scan lifecycle.
@@ -2548,16 +2571,37 @@
       }
     }
     for (let at = groups.length - 1; at >= 0 && selected.size < MAX_TURNS; at--) selected.add(at);
+    // Resolve selected shell owners before publishing any descriptor or stamp.
+    // Repeated positional search keys are harmless; repeated stable native or
+    // typed exchange identities cannot certify either mounted owner.
+    const shellOwners = new Map(), shellEntryCounts = new Map();
+    for (const at of selected) {
+      const group = groups[at];
+      if (!group.isShell) continue;
+      try {
+        const owner = shellTurnOwner(fiberOf(group.fiberSection), group.fiberSection, group.turnId);
+        if (!owner) continue;
+        shellOwners.set(at, owner);
+        shellEntryCounts.set(owner.entry.id, (shellEntryCounts.get(owner.entry.id) || 0) + 1);
+      } catch { /* One unreadable owner cannot invalidate unrelated exchanges. */ }
+    }
     const responseBudget = { remaining: MAX_RESPONSE_TEXT };
     for (const at of [...selected].sort((a, b) => a - b)) {
       const group = groups[at];
       const section = group.fiberSection || group.sections[0];
       let entry = null;
       try {
-        const fiber = fiberOf(section);
+        const owner = shellOwners.get(at);
+        if (group.isShell && (!owner || nativeShellCounts.get(group.nativeKey) > 1 ||
+            shellEntryCounts.get(owner.entry.id) !== 1 ||
+            // The consumer can also join a unique page id to a descriptor before
+            // stamps arrive. Never let a different exchange's native alias name it.
+            (group.nativeKey !== owner.entry.id &&
+              (nativeShellCounts.has(owner.entry.id) || shellEntryCounts.has(group.nativeKey))))) continue;
+        const fiber = owner ? owner.fiber : fiberOf(section);
         if (!fiber) continue;
-        const shell = section.matches?.(SHELL_TURN) ? shellTurnSource(fiber, section, group.turnId) : null;
-        if (section.matches?.(SHELL_TURN) && !shell) continue;
+        const shell = owner ? shellTurnSource(owner, section, group.turnId) : null;
+        if (group.isShell && !shell) continue;
         const viewTurn = group.search ? turnViewOf(fiber) : null;
         const messages = shell ? shell.messages : viewTurn ? messagesFromTurnView(viewTurn) : turnMessagesOf(fiber);
         const codeReceipts = codeModeReceipts(messages || []);

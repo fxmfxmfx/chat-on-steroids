@@ -195,15 +195,17 @@ async function evaluate(expression) {
         const userId = '77777777-1111-4111-8111-' + String(at * 10 + 1).padStart(12, '0');
         const turnId = '77777777-1111-4111-8111-' + String(at * 10 + 2).padStart(12, '0');
         const answerId = '77777777-1111-4111-8111-' + String(at * 10 + 3).padStart(12, '0');
+        const nativeKey = at === 1 ? userId : '77777777-1111-4111-8111-' + String(at * 10 + 4).padStart(12, '0');
+        const searchKey = at === 1 ? turnId : at === 2 ? nativeKey : 'fallback-turn-0';
         let clicked = 0, receipted = 0;
-        const entry = { id: turnId, conversationId: THREAD, turn: { status: 'in_progress', messageIds: [userId, answerId], items: [
+        const entry = { id: turnId, ...(at > 1 ? { turnKey: nativeKey } : {}), conversationId: THREAD, turn: { status: 'in_progress', messageIds: [userId, answerId], items: [
           { type: 'user-message', messageId: userId, serverMessageId: userId, message: submitted },
           { type: 'assistant-message', messageId: answerId, content: 'Working', phase: 'final_answer', completed: false }
         ] } };
-        const row = document.createElement('div'); row.setAttribute('data-turn-key', userId);
-        row.innerHTML = '<div data-content-search-turn-key="' + turnId + '"><div data-content-search-unit-key="' + turnId + ':0:user"><div data-user-message-bubble><div class="whitespace-pre-wrap"></div></div></div><span hidden data-chatgpt-agent-turn-start></span><div data-content-search-unit-key="' + turnId + ':1:assistant"><div data-markdown-text-style="assistant-message">Working</div></div></div>';
+        const row = document.createElement('div'); row.setAttribute('data-turn-key', nativeKey);
+        row.innerHTML = '<div data-content-search-turn-key="' + searchKey + '"><div data-content-search-unit-key="' + searchKey + ':0:user"><div data-user-message-bubble><div class="whitespace-pre-wrap"></div></div></div><span hidden data-chatgpt-agent-turn-start></span><div data-content-search-unit-key="' + searchKey + ':1:assistant"><div data-markdown-text-style="assistant-message">Working</div></div></div>';
         row.querySelector('.whitespace-pre-wrap').textContent = submitted;
-        row.__reactFiber$fixture = f.chain({ entry }, f.top);
+        row.__reactFiber$fixture = f.chain(at === 3 ? { entry, turnKey: nativeKey } : { entry }, f.top);
         f.api.sendButton().addEventListener('click', event => {
           event.preventDefault(); clicked++; box.replaceChildren();
           document.querySelector('[data-thread-find-target]').append(row); void f.ask();
@@ -215,10 +217,10 @@ async function evaluate(expression) {
         if (!sent || clicked !== 1 || receipted !== 1) throw new Error('Native exact Send receipt failed');
         entry.turn.status = 'complete'; entry.turn.items[1].completed = true;
         const finished = await f.ask();
-        if (finished.turns.at(-1).endMessageId !== answerId || f.api.generating()) throw new Error('Native final did not release composer');
+        if (finished.turns.at(-1).turnId !== turnId || finished.turns.at(-1).endMessageId !== answerId || f.api.generating()) throw new Error('Native final did not release composer');
         if (!finished.turns.at(-1).messages.some(message => message.rawMessageId === answerId && message.stable === true)) throw new Error('Native final lost handoff identity');
       }
-      checks.push('three native sends clicked once each, matched exact user receipts and settled exact finals');
+      checks.push('three native sends (legacy, independent typed, typed positional) clicked once each, matched exact user receipts and settled exact finals');
       checks.push('completed native final ids retain handoff capture proof without classic parent metadata');
       for (const source of ['request', 'result', 'embedded']) {
         const paired = fixture(), { mapping, step, resultId } = pairedShellCall(paired);

@@ -9,16 +9,18 @@ window.verifyCommittedShellReact = async (fiberSource, domSource) => {
   const conversationId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
   const user = '11111111-1111-4111-8111-111111111111';
   const turnId = '22222222-2222-4222-8222-222222222222';
+  const turnKey = '44444444-4444-4444-8444-444444444444';
   const call = '33333333-3333-4333-8333-333333333333';
   document.body.innerHTML = '<div id="react-verification-root"></div>';
   window.eval(fiberSource); window.eval(domSource);
   let serial = 0, suspended = false, entered, release;
   const pending = new Promise(resolve => { release = () => { suspended = false; resolve(); }; });
   const reached = new Promise(resolve => { entered = resolve; });
-  function Exchange({ entry }) {
-    return h('div', { 'data-turn-key': user },
-      h('div', { 'data-content-search-turn-key': turnId },
-        h('div', { 'data-content-search-unit-key': `${turnId}:0:user` },
+  function Exchange({ entry, turnKey: nativeKey }) {
+    const searchKey = entry.revision % 2 ? 'fallback-turn-0' : nativeKey;
+    return h('div', { 'data-turn-key': nativeKey },
+      h('div', { 'data-content-search-turn-key': searchKey },
+        h('div', { 'data-content-search-unit-key': `${searchKey}:0:user` },
           h('div', { 'data-user-message-bubble': '' }, 'Diagnostic task')),
         h('span', { 'data-chatgpt-agent-turn-start': '' }),
         h('div', { 'data-native-revision': entry.revision }, `Revision ${entry.revision}`)));
@@ -29,11 +31,11 @@ window.verifyCommittedShellReact = async (fiberSource, domSource) => {
       renderedTurns: [{ id: turnId, turn: entry.turn }] }), [entry, mapping]);
     if (suspended) { entered(); throw pending; }
     return h('main', { 'data-app-shell-main-surface': '', 'data-noise': noise },
-      h('div', { 'data-thread-find-target': 'conversation' }, h(MemoExchange, { entry })));
+      h('div', { 'data-thread-find-target': 'conversation' }, h(MemoExchange, { entry, turnKey })));
   }
   const root = createRoot(document.getElementById('react-verification-root'));
   const state = (revision, entry = null) => ({ conversationId, noise: revision,
-    entry: entry || { id: turnId, conversationId, revision, turn: { status: 'in_progress',
+    entry: entry || { id: turnId, turnKey, conversationId, revision, turn: { status: 'in_progress',
       messageIds: [user, call], items: [
         { type: 'user-message', messageId: user, serverMessageId: user, message: 'Diagnostic task' },
         { type: 'chatgpt-reasoning-group', items: [{ type: 'mcp-tool-call', callId: call,
@@ -59,6 +61,7 @@ window.verifyCommittedShellReact = async (fiberSource, domSource) => {
   const observations = [];
   const expectRequest = async (expected, stage) => {
     const start = performance.now(), result = await sample();
+    if (result.turns.length !== 1 || result.turns[0].turnId !== turnId) throw Error(stage + ': lost canonical exchange identity');
     const requests = result.turns.flatMap(turn => turn.requests.map(request => request.requestId));
     if (requests.length !== 1 || requests[0] !== expected) throw Error(`${stage}: expected ${expected}, got ${JSON.stringify(requests)}`);
     observations.push({ stage, request: requests[0], durationMs: Math.round((performance.now() - start) * 100) / 100 });
@@ -95,7 +98,7 @@ window.verifyCommittedShellReact = async (fiberSource, domSource) => {
     if (!document.querySelector('[data-thread-find-target] [data-turn-key]')) throw Error('Unmount fixture lost its native anchors');
     if ((await sample()).turns.length) throw Error('Unmounted React owner was read');
     return { reactVersion: React.version, observations,
-      checks: ['real React commits update request identity across retained DOM pointers',
+      checks: ['real React commits preserve canonical exchange identity across independent typed and positional keys and retained DOM pointers',
         'memoized children use their committed ancestor metadata',
         'suspended uncommitted requests stay excluded',
         'unmounted host pointers cannot restore stale evidence'] };

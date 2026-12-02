@@ -5451,10 +5451,16 @@ after the end is filed under the turn that began then, and the request's ownersh
 a late result of a call that started before the end stays with the earlier turn (`turnOpenAt`).
 The shell reader (`fiber.js`, `shellTurnSource`) keeps the typed exchange id separate from
 the search index's slot key. If the search key differs from the typed exchange id, the
-mounted section's native key must identify that exchange or its opening user message;
-the search key must agree with the native key, be positional, or be absent. A positional
-key alone or a conflicting stable key is not proof of ownership. Shell sections are
-scanned individually so a repeated positional key cannot merge adjacent exchanges.
+mounted section's native key must identify that exchange, its opening user message, or
+its typed `entry.turnKey` (#2362, independently observed by wing9c and biersack1515).
+For an independent typed key, the committed row's `turnKey` must agree when present;
+without that corroboration the native and search DOM anchors must both match the typed key.
+The search key must agree with the native key, be positional, or be absent. Search anchors
+inside authored prose or another exchange are not evidence; multiple native anchors abstain.
+A positional key alone or a conflicting stable key is not proof of ownership. Shell sections
+are scanned individually: repeated positional keys do not merge exchanges, and colliding
+stable native keys, typed exchange ids among selected owners, or collisions between those
+identities do not certify either turn.
 Each shell turn descriptor names the user message that opened it (`question`, fiber.js
 `shellQuestion`); content.js sends it with `turn_trace`, and `writeTurnTrace` refuses an outline
 whose question differs from the turn's recorded question (`timelineTurns[turnId].questionId`), so

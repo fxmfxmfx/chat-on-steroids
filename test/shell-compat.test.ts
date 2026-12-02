@@ -162,6 +162,27 @@ function addExchange(f: ReturnType<typeof fixture>, ordinal: number, text: strin
     entry.turn.items[1]!.content = 'Finished'; node.querySelector('[data-markdown-text-style]')!.textContent = 'Finished'; } };
 }
 
+/** #2362: the provider may key a mounted row independently of both its exchange and question. */
+function typedShellKey(f: ReturnType<typeof fixture>, entry: { id: string } = f.entry,
+  key = OTHER, { rowKey = true, searchKey = key }: { rowKey?: boolean; searchKey?: string } = {}) {
+  const section = [...f.doc.querySelectorAll('[data-turn-key]')].find(node => (node as any).__reactFiber$fixture?.memoizedProps?.entry === entry)!;
+  const row = (section as any).__reactFiber$fixture;
+  Object.assign(entry, { turnKey: key });
+  if (rowKey) row.memoizedProps.turnKey = key;
+  const search = section.querySelector('[data-content-search-turn-key]')!;
+  const old = search.getAttribute('data-content-search-turn-key')!;
+  section.setAttribute('data-turn-key', key);
+  search.setAttribute('data-content-search-turn-key', searchKey);
+  for (const slot of section.querySelectorAll('[data-content-search-unit-key]')) {
+    slot.setAttribute('data-content-search-unit-key', slot.getAttribute('data-content-search-unit-key')!.replace(old + ':', searchKey + ':'));
+  }
+  return { section, row, search };
+}
+
+function independentKey(entry: { id: string }) {
+  return entry.id.replace(/^[^-]+/, '77777777');
+}
+
 function firstMissingPicker(f: ReturnType<typeof fixture>) {
   return new Promise<void>(resolve => {
     const receive = (event: MessageEvent) => {
@@ -482,6 +503,170 @@ it('keeps adjacent shell exchanges separate when the search index repeats a posi
     { turnId: second.entry.id, endMessageId: second.answerId }
   ]);
   expect(f.api.messages().map((m: any) => m.id)).toEqual([USER, ANSWER, second.userId, second.answerId]);
+});
+
+it.each([
+  ['opening-message key', USER, true],
+  ['wing9c: native and typed keys', OTHER, false],
+  ['biersack1515: committed row key too', OTHER, true]
+] as const)('#2362 reads %s with exact message identities and completion', async (_label, key, rowKey) => {
+  const f = fixture();
+  typedShellKey(f, f.entry, key, { rowKey });
+  expect((await f.ask()).turns).toMatchObject([{ turnId: TURN, endMessageId: null }]);
+  expect(f.api.messages().map((m: any) => m.id)).toEqual([USER, ANSWER]);
+  f.entry.turn.status = 'complete'; f.entry.turn.items[2].completed = true;
+  expect((await f.ask()).turns).toMatchObject([{ turnId: TURN, endMessageId: ANSWER }]);
+  expect(f.api.messages().map((m: any) => m.id)).toEqual([USER, ANSWER]);
+  // A repeated scan of the completed exchange must preserve the same provider identities.
+  const secondScan = (await f.ask()).turns;
+  expect(secondScan).toMatchObject([{ turnId: TURN, endMessageId: ANSWER,
+    messages: [{ role: 'user', rawMessageId: USER }, { role: 'assistant', rawMessageId: ANSWER }] }]);
+});
+
+it.each(['entry key', 'row key', 'native key', 'search key', 'missing search key', 'ambiguous search key', 'positional only', 'duplicate message', 'conflicting user id'] as const)
+  ('#2362 rejects %s conflicts and removes obsolete stamps', async conflict => {
+    const f = fixture(), { section, row, search } = typedShellKey(f);
+    f.entry.turn.status = 'complete'; f.entry.turn.items[2].completed = true;
+    expect((await f.ask()).turns).toHaveLength(1);
+    if (conflict === 'entry key') Object.assign(f.entry, { turnKey: USER });
+    if (conflict === 'row key') row.memoizedProps.turnKey = USER;
+    if (conflict === 'native key') section.setAttribute('data-turn-key', CALL);
+    if (conflict === 'search key') search.setAttribute('data-content-search-turn-key', CALL);
+    if (conflict === 'missing search key') {
+      delete row.memoizedProps.turnKey; search.removeAttribute('data-content-search-turn-key');
+    }
+    if (conflict === 'ambiguous search key') {
+      const other = f.doc.createElement('div'); other.setAttribute('data-content-search-turn-key', CALL); section.append(other);
+    }
+    if (conflict === 'positional only') {
+      Object.assign(f.entry, { turnKey: 'fallback-turn-0' }); row.memoizedProps.turnKey = 'fallback-turn-0';
+      section.setAttribute('data-turn-key', 'fallback-turn-0'); search.setAttribute('data-content-search-turn-key', 'fallback-turn-0');
+    }
+    if (conflict === 'duplicate message') f.entry.turn.items.push({ ...f.entry.turn.items[2] });
+    if (conflict === 'conflicting user id') f.entry.turn.items[0].serverMessageId = CALL;
+    expect((await f.ask()).turns).toEqual([]);
+    expect(section.hasAttribute('data-clf-fiber-turn')).toBe(false);
+    expect(f.api.messages()).toEqual([]);
+  });
+
+it('#2362 keeps two independently owned exchanges with the same positional search key, even when it renumbers', async () => {
+  const f = fixture(), second = addExchange(f, 2, 'Second question');
+  const first = typedShellKey(f, f.entry, OTHER, { searchKey: 'fallback-turn-0' });
+  typedShellKey(f, second.entry, independentKey(second.entry), { searchKey: 'fallback-turn-0' });
+  f.entry.turn.status = 'complete'; f.entry.turn.items[2].completed = true; second.finish();
+  const expected = [{ turnId: TURN, endMessageId: ANSWER }, { turnId: second.entry.id, endMessageId: second.answerId }];
+  expect((await f.ask()).turns).toMatchObject(expected);
+  expect(f.api.messages().map((m: any) => m.id)).toEqual([USER, ANSWER, second.userId, second.answerId]);
+  first.search.setAttribute('data-content-search-turn-key', 'fallback-turn-7');
+  for (const slot of first.section.querySelectorAll('[data-content-search-unit-key]')) {
+    slot.setAttribute('data-content-search-unit-key', slot.getAttribute('data-content-search-unit-key')!.replace('fallback-turn-0:', 'fallback-turn-7:'));
+  }
+  expect((await f.ask()).turns).toMatchObject(expected);
+  expect(f.api.messages().map((m: any) => m.id)).toEqual([USER, ANSWER, second.userId, second.answerId]);
+});
+
+it.each(['native', 'exchange'] as const)('#2362 refuses a collision of stable %s identities across mounted exchanges', async collision => {
+  const f = fixture(), second = addExchange(f, 2, 'Second question');
+  typedShellKey(f);
+  typedShellKey(f, second.entry, collision === 'native' ? OTHER : independentKey(second.entry));
+  f.entry.turn.status = 'complete'; f.entry.turn.items[2].completed = true; second.finish();
+  if (collision === 'exchange') second.entry.id = TURN;
+  expect((await f.ask()).turns).toEqual([]);
+  expect(f.doc.querySelectorAll('[data-clf-fiber-turn]')).toHaveLength(0);
+});
+
+it('#2362 rejects an exchange id that is another mounted turn\'s native key without losing an unrelated turn', async () => {
+  const f = fixture(), second = addExchange(f, 2, 'Second question'), third = addExchange(f, 3, 'Third question');
+  typedShellKey(f, f.entry, second.entry.id);
+  typedShellKey(f, second.entry, independentKey(second.entry));
+  typedShellKey(f, third.entry, independentKey(third.entry));
+  f.entry.turn.status = 'complete'; f.entry.turn.items[2].completed = true; second.finish(); third.finish();
+  expect((await f.ask()).turns).toMatchObject([{ turnId: third.entry.id, endMessageId: third.answerId }]);
+  expect(f.api.messages().map((m: any) => m.id)).toEqual([third.userId, third.answerId]);
+});
+
+it('#2362 reads older completed exchanges in a fresh document and never starts a historical generation', async () => {
+  const f = fixture();
+  const second = addExchange(f, 2, 'Second question');
+  typedShellKey(f); typedShellKey(f, second.entry, independentKey(second.entry));
+  f.entry.turn.status = 'complete'; f.entry.turn.items[2].completed = true; second.finish();
+  const r = await recorder(f);
+  try {
+    await vi.waitFor(() => {
+      expect(r.events()).toContainEqual(expect.objectContaining({ kind: 'assistant_message', providerMessageId: ANSWER, final: true }));
+      expect(r.events()).toContainEqual(expect.objectContaining({ kind: 'assistant_message', providerMessageId: second.answerId, final: true }));
+      expect(r.events()).toContainEqual(expect.objectContaining({ kind: 'user_message', messageId: USER }));
+      expect(r.events()).toContainEqual(expect.objectContaining({ kind: 'user_message', messageId: second.userId }));
+    });
+    const recorded = () => r.events().filter((e: any) => e.kind === 'assistant_message' && e.final).map((e: any) => e.providerMessageId);
+    expect(recorded().sort()).toEqual([ANSWER, second.answerId].sort());
+    await r.hook.refreshFiber(); r.hook.observe(); await r.hook.flush();
+    expect(recorded().sort()).toEqual([ANSWER, second.answerId].sort());
+    expect(r.events().filter((e: any) => e.kind === 'turn_start')).toEqual([]);
+  } finally { (f.win as any).__CLF_CONTENT_RECORDER__?.stop(); }
+});
+
+it('#2362 uses the exact question for an unfinished Automatic Continue, with one send and receipt', async () => {
+  const f = fixture(), edit = editing(f);
+  typedShellKey(f);
+  f.entry.turn.status = 'cancelled'; // the visible answer is not a native final
+  const id = '88888888-1111-4111-8111-000000000001', text = 'Continue the unfinished work.';
+  const submitted: string[] = [];
+  let latest: ReturnType<typeof addExchange>;
+  f.doc.querySelector('button[type="submit"]')!.addEventListener('click', event => {
+    event.preventDefault(); submitted.push(edit.serialize());
+    latest = addExchange(f, 1, submitted[0]!);
+    typedShellKey(f, latest.entry, independentKey(latest.entry));
+    edit.box.replaceChildren();
+  });
+  const r = await recorder(f, { desktop_input: m => ({ ok: true, data: m.authorize || m.ack || m.fail || m.recoveryAction
+    ? { ok: true } : { input: { id, owner: 'recovery-owner', text, model: null, reasoningEffort: null,
+      recovery: { questionId: USER, phase: 'ready' }, silenceBoundary: { turnId: 'old-local-turn' } } } }) });
+  try {
+    const pending = r.runtime({ type: 'clf-desktop-input', id, conversationId: THREAD,
+      silenceTurnId: 'old-local-turn', recovery: { questionId: USER, stop: false } });
+    await vi.waitFor(() => expect(submitted).toEqual([text]), { timeout: 5000 });
+    await r.hook.refreshFiber(); r.hook.observe();
+    expect(await pending).toEqual({ ok: true });
+    expect(r.sent.filter(m => m.type === 'desktop_input' && m.ack && m.id === id)).toEqual([
+      expect.objectContaining({ messageId: latest!.userId })
+    ]);
+    latest!.finish(); await r.hook.refreshFiber(); r.hook.observe(); await r.hook.flush();
+    expect(r.events()).toContainEqual(expect.objectContaining({ kind: 'assistant_message', providerMessageId: latest!.answerId, final: true }));
+    expect(r.events().filter((e: any) => e.kind === 'turn_end' && e.outcome === 'completed')).toHaveLength(1);
+    expect(r.sent.filter(m => m.reason === 'recovery-question-unreadable')).toEqual([]);
+  } finally { (f.win as any).__CLF_CONTENT_RECORDER__?.stop(); }
+}, 15000);
+
+it('#2362 does not let a quoted or foreign search anchor prove a typed owner', async () => {
+  const f = fixture(), { section, search } = typedShellKey(f, f.entry, OTHER, { rowKey: false });
+  expect((await f.ask()).turns).toHaveLength(1);
+  search.removeAttribute('data-content-search-turn-key');
+  const quote = f.doc.createElement('div'); quote.setAttribute('data-content-search-turn-key', OTHER);
+  section.querySelector('[data-markdown-text-style]')!.append(quote);
+  expect((await f.ask()).turns).toEqual([]);
+  expect(f.api.messages()).toEqual([]);
+});
+
+it.each(['correct-final', 'wrong-question'] as const)('#2362 Automatic Continue respects the native question and final (%s)', async mode => {
+  const f = fixture(), edit = editing(f);
+  typedShellKey(f);
+  f.entry.turn.status = 'complete'; f.entry.turn.items[2].completed = true;
+  const submitted = vi.fn();
+  f.doc.querySelector('button[type="submit"]')!.addEventListener('click', submitted);
+  const r = await recorder(f);
+  try {
+    const id = '88888888-1111-4111-8111-000000000001';
+    expect(await r.runtime({ type: 'clf-desktop-input', id, conversationId: THREAD,
+      silenceTurnId: 'old-local-turn', recovery: { questionId: mode === 'correct-final' ? USER : CALL, stop: false } })).toEqual({ ok: false });
+    expect(submitted).not.toHaveBeenCalled(); expect(edit.box.textContent).toBe('');
+    if (mode === 'correct-final') {
+      expect(r.sent).toContainEqual(expect.objectContaining({ type: 'desktop_input', id, recoveryVeto: 'page-final' }));
+      expect(r.sent.filter(m => m.reason === 'recovery-question-unreadable')).toEqual([]);
+    } else {
+      expect(r.sent).toContainEqual(expect.objectContaining({ type: 'page_note', reason: 'recovery-question-changed', newestUser: USER }));
+    }
+  } finally { (f.win as any).__CLF_CONTENT_RECORDER__?.stop(); }
 });
 
 it('reports an explicit per-call completion without a synthetic result message', async () => {
@@ -1554,7 +1739,7 @@ it('hides a prompt frame the composer escaped on readback', async () => {
   expect(raw.hasAttribute('data-clf-prompt-hidden')).toBe(true);
 });
 
-it.each(['exchange', 'opening'] as const)('delivers three successive shell inputs with exact receipts and completed answers (%s key)', async keyMode => {
+it.each(['exchange', 'opening', 'typed', 'typed-positional'] as const)('delivers three successive shell inputs with exact receipts and completed answers (%s key)', async keyMode => {
   const f = fixture(), edit = editing(f);
   f.entry.turn.status = 'complete'; f.entry.turn.items[2].completed = true;
   let offered: any, latest: ReturnType<typeof addExchange>, count = 0;
@@ -1562,6 +1747,10 @@ it.each(['exchange', 'opening'] as const)('delivers three successive shell input
   f.doc.querySelector('button[type="submit"]')!.addEventListener('click', event => {
     event.preventDefault(); const text = edit.serialize(); submitted.push(text);
     latest = addExchange(f, ++count, text); edit.box.replaceChildren();
+    if (keyMode === 'typed' || keyMode === 'typed-positional') {
+      const key = independentKey(latest.entry);
+      typedShellKey(f, latest.entry, key, { searchKey: keyMode === 'typed' ? key : 'fallback-turn-0' });
+    }
     if (keyMode === 'opening') {
       const section = f.doc.querySelector(`[data-turn-key="${latest.userId}"]`)!;
       section.querySelector('[data-content-search-turn-key]')!.setAttribute('data-content-search-turn-key', latest.userId);
@@ -1620,7 +1809,7 @@ it('sends the app the running turn\'s outline under its local turn, once per cha
   } finally { (f.win as any).__CLF_CONTENT_RECORDER__.stop(); }
 }, 15000);
 
-it('keeps one lifecycle when the shell unmounts the question while its answer stays (#910)', async () => {
+it.each([false, true])('keeps one lifecycle when the shell unmounts the question while its answer stays (#910, typed key=%s)', async typed => {
   // #900 showed ChatGPT dropping an exchange's user slot while the answer stayed mounted. turns()
   // then skipped the whole exchange, so its final and turn_end never arrived and the page stayed
   // "Working". The answer keeps its exact data-turn-key identity; nothing is inferred from text.
@@ -1631,6 +1820,7 @@ it('keeps one lifecycle when the shell unmounts the question while its answer st
   f.doc.querySelector('button[type="submit"]')!.addEventListener('click', event => {
     event.preventDefault(); const text = edit.serialize(); submitted.push(text);
     latest = addExchange(f, ++count, text); edit.box.replaceChildren();
+    if (typed) typedShellKey(f, latest.entry, independentKey(latest.entry));
   });
   const r = await recorder(f, { desktop_input: m => ({ ok: true, data: m.authorize || m.ack || m.fail ? { ok: true } : { input: offered } }) });
   const deliver = async (at: number, text: string) => {
@@ -1649,7 +1839,7 @@ it('keeps one lifecycle when the shell unmounts the question while its answer st
     // The question unmounts; the answer and its exchange stay.
     const exchange = f.doc.querySelectorAll('[data-turn-key]')[1]!;
     exchange.querySelector('[data-content-search-unit-key$=":user"]')!.remove();
-    expect(f.api.turns().at(-1)).toMatchObject({ role: 'assistant', id: latest!.userId });
+    expect(f.api.turns().at(-1)).toMatchObject({ role: 'assistant', id: typed ? independentKey(latest!.entry) : latest!.userId });
     latest!.finish(); await r.hook.refreshFiber(); r.hook.observe(); await r.hook.flush();
     await vi.waitFor(() => expect(r.events()).toContainEqual(expect.objectContaining({ kind: 'assistant_message', providerMessageId: latest!.answerId, final: true })), { timeout: 3000 });
     const ended = r.events().filter((e: any) => e.kind === 'turn_end');
@@ -1663,7 +1853,7 @@ it('keeps one lifecycle when the shell unmounts the question while its answer st
   } finally { (f.win as any).__CLF_CONTENT_RECORDER__.stop(); }
 }, 15000);
 
-it('confirms an app send whose exchange ChatGPT draws without the user slot', async () => {
+it.each([false, true])('confirms an app send whose exchange ChatGPT draws without the user slot (typed key=%s)', async typed => {
   // 2026-10-02, live: a chat opened by Compact & Resume, a Goal helper and a Temporary Chat drew
   // their first exchange with no user slot. The page model held the exact user message, but no
   // reader saw one: the Send receipt was never confirmed, no turn opened, and the resumed chat
@@ -1675,6 +1865,7 @@ it('confirms an app send whose exchange ChatGPT draws without the user slot', as
   f.doc.querySelector('button[type="submit"]')!.addEventListener('click', event => {
     event.preventDefault(); const text = edit.serialize(); submitted.push(text);
     latest = addExchange(f, 1, text, { userSlot: false }); edit.box.replaceChildren();
+    if (typed) typedShellKey(f, latest.entry, independentKey(latest.entry));
   });
   const r = await recorder(f, { desktop_input: m => ({ ok: true, data: m.authorize || m.ack || m.fail ? { ok: true } : { input: offered } }) });
   try {
@@ -1967,7 +2158,7 @@ it('correlates an early shell stream request through the real observer and recor
   expect(JSON.stringify(r.sent)).not.toContain('NEVER_COPY_STREAM_TEXT');
   win.__CLF_CONTENT_RECORDER__.stop();
 });
-it('sends a marked shell handoff once and captures its exact completed brief instead of the preceding answer', async () => {
+it.each([false, true])('sends a marked shell handoff once and captures its exact completed brief instead of the preceding answer (typed key: %s)', async typed => {
   const f = fixture(), edit = editing(f), token = '0123456789abcdef0123456789abcdef';
   f.entry.turn.status = 'complete'; f.entry.turn.items[2].completed = true;
   const prompt = `[[CLF-HANDOFF:${token}]]\n\nWrite the brief. Keep **Markdown** and C:\\work intact.`;
@@ -1976,6 +2167,7 @@ it('sends a marked shell handoff once and captures its exact completed brief ins
   let source: ReturnType<typeof addExchange>, state = 'not-attempted';
   f.doc.querySelector('button[type="submit"]')!.addEventListener('click', event => {
     event.preventDefault(); submitted.push(edit.serialize()); source = addExchange(f, 8, submitted[0]!); edit.box.replaceChildren();
+    if (typed) typedShellKey(f, source.entry, independentKey(source.entry));
   });
   const r = await recorder(f, { compact: m => {
     if (m.sourceAttempt) { state = 'attempted-unresolved'; return { ok: true, data: { allowed: true } }; }
@@ -2008,7 +2200,7 @@ it.each(['streaming', 'cancelled', 'conflicting-conversation'])('does not promot
   expect(turns[0].messages.filter((message: any) => message.role === 'assistant').every((message: any) => message.stable === false)).toBe(true);
 });
 
-it.each([false, true])('commits a shell resume and records its response before identity hydration (provisional=%s)', async provisional => {
+it.each([[false, false], [true, false], [false, true], [true, true]] as const)('commits a shell resume and records its response before identity hydration (provisional=%s, typed key=%s)', async (provisional, typed) => {
   const f = fixture(), edit = editing(f), commandId = 'shell-resume-command', token = '0123456789abcdef0123456789abcdef';
   f.doc.querySelector('[data-thread-find-target]')!.replaceChildren();
   page.reconfigure({ url: `https://chatgpt.com/?clf=${commandId}` });
@@ -2019,6 +2211,7 @@ it.each([false, true])('commits a shell resume and records its response before i
   const submitted: string[] = [];
   f.doc.querySelector('button[type="submit"]')!.addEventListener('click', event => {
     event.preventDefault(); submitted.push(edit.serialize()); resumed = addExchange(f, 9, submitted[0]!); edit.box.replaceChildren();
+    if (typed) typedShellKey(f, resumed.entry, independentKey(resumed.entry));
     if (provisional) resumed.entry.conversationId = `local-chatgpt:${OTHER}`;
     f.win.history.pushState({}, '', `/c/${THREAD}`);
   });

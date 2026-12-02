@@ -114,6 +114,7 @@ const {
   startBridge,
   stopBridge,
   sweepStaleSwarm,
+  publishRecoveredResume,
   cancelResumeNow,
   pickupNow,
   noteRecoverySweepTick,
@@ -151,6 +152,7 @@ const {
   abortContinuation,
   attachSummary,
   beginContinuationDestinationSendNow,
+  bindContinuationDestinationMessageNow,
   claimContinuationNow,
   commitContinuation,
   continuationByToken,
@@ -1510,7 +1512,7 @@ describe('provisioning', () => {
 });
 
 describe('active agent tab discard projection', () => {
-  it('reuses sleeping workers after two minutes and releases their pages after five without retiring them', async () => {
+  it('releases settled worker pages promptly, preserves worker identity, and protects a later wake', async () => {
     const previous = getConfig();
     await saveConfig({ ...previous, multiAgent: { ...previous.multiAgent, maxWorkers: 3 }, ui: { ...previous.ui, tabsToKeepOpen: 1 } });
     try {
@@ -1526,14 +1528,15 @@ describe('active agent tab discard projection', () => {
       expect(status.reusableConversations).toEqual([]);
       expect(status.sleepingWorkerConversations).toBeUndefined();
       expect(status.managedConversations).toEqual(expect.arrayContaining(chats));
-      expect(status.closableConversations).toEqual([]);
+      expect(status.closableConversations).toEqual(chats.slice(0, 2));
+      expect(status.retiredConversations).toEqual([]);
       expect(status.nonDiscardableConversations).not.toContain(chats[2]); // broker state alone is not live page work
       const now = Date.now();
       const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 121_000);
       try {
         noteAgentAlive(chats[0], 'page'); // periodic page presence must not renew idle work
         const quiet = (await request('POST', '/status', { body: { openConversations: chats } })).body;
-        expect(quiet.closableConversations).toEqual([]);
+        expect(quiet.closableConversations).toEqual(chats.slice(0, 2));
         expect(quiet.retiredConversations).toEqual([]);
         expect(quiet.reusableConversations).toEqual(chats.slice(0, 2));
         setChatBlocked(chats[2]!, true);
@@ -1557,6 +1560,13 @@ describe('active agent tab discard projection', () => {
       } finally { clock.mockRestore(); }
       const onlyOpen = (await request('POST', '/status', { body: { openConversations: [chats[0]] } })).body;
       expect(onlyOpen.managedConversations).toEqual([chats[0]]);
+      wake([{ to: 'worker-1', text: 'Do the next piece of work.' }]);
+      await vi.waitFor(async () => {
+        const waking = (await request('POST', '/status', { body: { openConversations: [chats[0]] } })).body;
+        expect(waking.nonDiscardableConversations).toContain(chats[0]);
+        expect(waking.closableConversations).not.toContain(chats[0]);
+        expect(waking.revivals).toEqual(expect.arrayContaining([expect.objectContaining({ conversationId: chats[0] })]));
+      });
       expect((await request('POST', '/status', { body: { openConversations: Array(400).fill(chats[0]) } })).status).toBe(200);
       expect((await request('POST', '/status', { body: { openConversations: Array(10_001).fill(chats[0]) } })).status).toBe(400);
       await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, tabsToKeepOpen: 2 } });
@@ -1578,6 +1588,22 @@ describe('active agent tab discard projection', () => {
       expect(idle.managedConversations).not.toContain(resumed);
       expect(idle.closableConversations).not.toContain(resumed);
     } finally { clock.mockRestore(); }
+  });
+
+  it('keeps a resumed destination personal even when its original session was started in CoS', async () => {
+    await pair();
+    const from = randomUUID();
+    const destination = randomUUID();
+    const source = await createSession({ conversationId: from,
+      origin: { kind: 'desktop', fromSessionId: null, agentId: null, task: '' } });
+    const token = await readyContinuation(source.id, 'keep working from the project', from);
+    expect(await commitContinuation(token, destination)).toBe(true);
+
+    const status = (await request('POST', '/status', { body: { openConversations: [from, destination] } })).body;
+    expect((await getSession(source.id))?.origin?.kind).toBe('desktop');
+    expect(status.managedConversations).toContain(from);
+    expect(status.managedConversations).not.toContain(destination);
+    expect(status.closableConversations).not.toContain(destination);
   });
 
   it.each(['opening', 'established', 'missing-source', 'same-source'])('retires only cancelled claimed dedicated helpers, preserving source and personal chats (%s)', async kind => {
@@ -3688,7 +3714,8 @@ describe('automatic compaction', () => {
       expect(await claimContinuationNow(ticket, 'page-b')).not.toBeNull();
       expect((await beginContinuationDestinationSendNow(ticket))?.allowed).toBe(true);
       expect(await dispatchContinuationDestinationSendNow(ticket)).toBe(true);
-      if (sendState === 'sent') expect(await bindContinuationDestinationMessageNow(ticket, randomUUID(), 'm-resume-bootstrap')).toBe(true);
+      const destination = randomUUID();
+      if (sendState === 'sent') expect(await bindContinuationDestinationMessageNow(ticket, destination, 'm-resume-bootstrap')).toBe(true);
       expect(continuationByToken(ticket)).toMatchObject({ state: 'claimed', destinationSend: { state: sendState } });
       const saved = (await getSession(sessionId))!.lastHandoffId!;
       let replaced = false;
@@ -3714,7 +3741,8 @@ describe('automatic compaction', () => {
         expect((await getSession(sessionId))).toMatchObject({ conversationId: from, lastHandoffId: saved });
         expect(log.filter(message => message.includes(`${ticket.slice(0, 8)} for ${from} opened its new chat but it never reported back; the chat is released and keeps its saved summary`))).toHaveLength(1);
       } else {
-        expect(continuationByToken(ticket)?.state).toBe('claimed');
+        expect(continuationForSession(sessionId)).toBeNull();
+        expect((await getSession(sessionId))?.conversationId).toBe(destination);
       }
     } finally { vi.useRealTimers(); }
   });
@@ -6235,6 +6263,59 @@ describe('delivering a bootstrap', () => {
     expect(pendingCommands().some((entry) => entry.id === command.id)).toBe(false);
   });
 
+  it('leaves a confirmed resume alive after a different conversation acknowledges its command', async () => {
+    await pair();
+    const from = 'a1a1a1a1-2222-4333-8444-555555555551';
+    const destination = 'b1b1b1b1-2222-4333-8444-555555555552';
+    const foreign = 'c1c1c1c1-2222-4333-8444-555555555553';
+    const { sessionId, token } = await compactedSession(from, 'the brief for the confirmed move');
+    const other = await createSession({ conversationId: foreign });
+    const command = queueResume(sessionId, token)!;
+    await redeem(command.id, 'tab-b');
+    expect((await beginContinuationDestinationSendNow(token))?.allowed).toBe(true);
+    expect(await dispatchContinuationDestinationSendNow(token)).toBe(true);
+    expect(await bindContinuationDestinationMessageNow(token, destination, 'resume-message-b')).toBe(true);
+
+    const stale = await request('POST', '/commands/ack', {
+      body: { id: command.id, client: 'tab-b', status: 'sent', conversationId: foreign }
+    });
+    expect(stale.status).toBe(409);
+    expect(continuationByToken(token)?.state).toBe('claimed');
+    expect((await getSession(sessionId))?.conversationId).toBe(from);
+    expect((await getSession(other.id))?.origin).toBeNull();
+
+    const lateFailure = await request('POST', '/commands/ack', {
+      body: { id: command.id, client: 'tab-b', status: 'failed' }
+    });
+    expect(lateFailure.status).toBe(503);
+    expect(continuationByToken(token)?.state).toBe('claimed');
+
+    const accepted = await request('POST', '/commands/ack', {
+      body: { id: command.id, client: 'tab-b', status: 'sent', conversationId: destination }
+    });
+    expect(accepted.body.committed).toBe(true);
+    expect((await getSession(sessionId))?.conversationId).toBe(destination);
+  });
+
+  it('finishes a confirmed resume during the existing maintenance pass without a browser retry', async () => {
+    await pair();
+    const from = 'a1a1a1a1-2222-4333-8444-555555555554';
+    const destination = 'b1b1b1b1-2222-4333-8444-555555555556';
+    const { sessionId, token } = await compactedSession(from, 'the brief for the pending local rebind');
+    const command = queueResume(sessionId, token)!;
+    await redeem(command.id, 'tab-b');
+    expect((await beginContinuationDestinationSendNow(token))?.allowed).toBe(true);
+    expect(await dispatchContinuationDestinationSendNow(token)).toBe(true);
+    expect(await bindContinuationDestinationMessageNow(token, destination, 'resume-message-b')).toBe(true);
+
+    vi.spyOn(sessionStoreModule, 'rebindSession').mockResolvedValueOnce(false);
+    await sweepStaleSwarm();
+    expect((await getSession(sessionId))?.conversationId).toBe(from);
+    expect(await sweepStaleSwarm()).toBe(true);
+    expect((await getSession(sessionId))?.conversationId).toBe(destination);
+    expect(pendingCommands().some((entry) => entry.id === command.id)).toBe(false);
+  });
+
   it('says once that a settled marker names no continuation, however often that page reloads', async () => {
     // The marker stays in the replacement chat's transcript for good, so every later load of
     // that page reads it again and names the same finished handoff. Measured 2026-09-19: 62 such
@@ -6306,17 +6387,18 @@ describe('delivering a bootstrap', () => {
    * The bootstrap this app types is the first thing said in the chat it opened, and the
    * recorder's ordinary rule — name a session after the first thing said in it — turned
    * that into the session's name. The installed build's list was a column of rows all
-   * called `Continue the previous ChatGPT ...`. The acknowledgement is the only moment
-   * at which the queued command and the conversation it became are both known, so this
-   * is where the name is settled.
+   * called `Continue the previous ChatGPT ...`. The app names the replacement after
+   * the handover proves it belongs to the source session.
    */
   it('names the chat it opened after the work, not after the bootstrap it typed', async () => {
     await pair();
-    const source = await createSession({ title: 'Harden the MCP workflows' });
-    const command = queueResume(source.id, await readyContinuation(source.id, 'carry on'))!;
+    const from = randomUUID();
+    const source = await createSession({ title: 'Harden the MCP workflows', conversationId: from });
+    const command = queueResume(source.id, await readyContinuation(source.id, 'carry on', from))!;
     await redeem(command.id);
     const conversationId = 'cccccccc-dddd-eeee-ffff-000000000000';
-    await request('POST', '/commands/ack', { body: { id: command.id, status: 'sent', conversationId } });
+    const ack = await request('POST', '/commands/ack', { body: { id: command.id, status: 'sent', conversationId } });
+    expect(ack.body.committed).toBe(true);
 
     const reply = await request('POST', '/events', {
       body: {
@@ -6331,7 +6413,8 @@ describe('delivering a bootstrap', () => {
         ]
       }
     });
-    const summary = await getSession(reply.body.sessionId);
+    expect(reply.body.sessionId).toBe(source.id);
+    const summary = await getSession(source.id);
     expect(summary?.title).toBe('Resumed · Harden the MCP workflows');
     expect(summary?.origin).toEqual({ kind: 'resume', fromSessionId: source.id, agentId: null, task: '' });
   });
@@ -9140,6 +9223,40 @@ describe('delivering a bootstrap', () => {
     await Promise.resolve();
     await Promise.resolve();
     expect(opened).toEqual([]);
+  });
+
+  it('recovers a sent resume before restoring its command and answers the old acknowledgement without opening a tab', async () => {
+    await pair();
+    const from = randomUUID();
+    const destination = randomUUID();
+    const { sessionId, token } = await compactedSession(from, 'restore the exact confirmed replacement');
+    const command = queueResume(sessionId, token)!;
+    await redeem(command.id, 'restarted-page');
+    expect((await beginContinuationDestinationSendNow(token))?.allowed).toBe(true);
+    expect(await dispatchContinuationDestinationSendNow(token)).toBe(true);
+    expect(await bindContinuationDestinationMessageNow(token, destination, 'resume-message-b')).toBe(true);
+    await flushDurable();
+    const snapshot = await readDurable<ContinuationSnapshot>(CONTINUATIONS_STATE);
+    expect(snapshot).not.toBeNull();
+
+    resetBridgeForTests();
+    await pair();
+    opened.length = 0;
+    setBrowserOpener(async (url) => { opened.push(url); });
+    setContinuationRecoveryHooks({ onRecoveredResume: publishRecoveredResume });
+    await restoreContinuations(snapshot);
+    await restoreCommands();
+
+    expect((await getSession(sessionId))).toMatchObject({
+      conversationId: destination, origin: { kind: 'resume', fromSessionId: sessionId }
+    });
+    expect(pendingCommands()).toEqual([]);
+    expect(opened).toEqual([]);
+    expect((await request('GET', '/status')).body.recoveryMonitoring).toBe(true);
+    const ack = await request('POST', '/commands/ack', {
+      body: { id: command.id, client: 'restarted-page', status: 'sent', conversationId: destination }
+    });
+    expect(ack.body.committed).toBe(true);
   });
 
   /**

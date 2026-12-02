@@ -96,8 +96,10 @@ losing the project, history, workers or queued instructions when a chat grows to
   create another opening attempt. Transfer opening authority when it is handed out.
 - Waiting chats and sleeping workers retain their durable history and identity, not an
   indefinite browser tab. Settled app-owned pages become eligible for New Chat reuse after
-  two minutes without work and automatic closure after five. Fresh document/draft/generation
-  checks remain mandatory; selected or recently accessed Chrome tabs veto idle closure, and pins veto closure and
+  two minutes without work and automatic closure after five. A worker that reported a result
+  can release its background page on the next safe pass. Fresh document/draft/generation
+  checks remain mandatory; selected or recently accessed tabs veto idle closure. Selection
+  in the app's own minimized, unfocused window does not count as reading. Pins veto closure and
   New Chat reuse. Terminal, blocked, cancelled, superseded and duplicate cleanup retains its
   separate authority. Unknown/personal ownership, live work and pending delivery are not idle.
   A Compact & Resume destination (origin `resume`) is the user's own chat moved forward, never an
@@ -2246,6 +2248,11 @@ late file cannot attach to a later draft, while ordinary edits and parallel impo
 
 Bridge chunks are bounded to 512 KiB and require the exact pre-send claimed input and attachment
 membership. Native upload completion and final provider submission are separate checks.
+Before Send authorization, the upload may adopt one remounted composer if the text is unchanged,
+the user has not interacted with either composer, and every new attachment tile belongs to the
+same upload. Numeric filename suffixes may disambiguate identical pasted names only when the
+full tile count matches each original name unambiguously. Send still requires the live editor
+and its exact attachment controls.
 Explicit image injection freezes `attachmentDelivery: tool` plus normalized `toolImages` in
 the same outbox row, preserving authored attachment IDs for idempotent retries. Staging owns
 the bounded original reads; `input-images.ts` fully decodes at most 12 MiB/30 million pixels
@@ -3911,9 +3918,11 @@ eligibility from existing app ownership, settled turns or sleeping workers, work
 and pending input/automation/continuation protection. Page presence never resets that clock.
 After two quiet minutes an eligible ordinary/prime/sleeping-worker page can be used by the
 existing New Chat input election; personal and dedicated decision chats are not candidates.
-After five quiet minutes an unused app-owned page can close. Its durable history, worker
-report and revival identity survive. The extension keeps selected pages and pages accessed
-within the same five-minute close window, using Chrome's tab-local `lastAccessed` without
+After five quiet minutes an unused app-owned page can close. A sleeping worker with a result
+can close on the next safe pass. Its durable history, report and revival identity survive, and
+a pending wake vetoes stale close eligibility. The extension keeps selected pages except in its own
+minimized, unfocused window. It keeps pages accessed within the same five-minute close window,
+using the browser's tab-local `lastAccessed` without
 changing model-work or reuse clocks. Idle cleanup rechecks pins/selection/recent access/navigation
 before and after the page proof and refuses unread journals,
 drafts, attachments or generation. Explicit terminal cleanup retains its two-minute grace;
@@ -4313,7 +4322,12 @@ The new ChatGPT chat joins the same session, as after any Compact & Resume.
 
 Restart restoration must converge on that same committed projection. A persisted send attempt
 can outlive a transport command; expiration releases transport, not permission for another
-blind Send. Automatic tickets can wait indefinitely before the request was sent and retain a
+blind Send. A durable destination message receipt already names the exact replacement chat.
+Startup and the compaction maintenance pass can finish its local rebind without another browser
+action, even after the ordinary waiting deadline. A conflicting browser ACK cannot redirect or
+abandon that move. A recovered receipt grants browser activity only for the remainder of its
+original activity window.
+Automatic tickets can wait indefinitely before the request was sent and retain a
 six-hour sent-request window; manual transport is shorter (ten minutes). Pickup budgets depend
 on phase: unsent 2m×5, writing 5m×3, opening 15m×3. An automatic ticket whose summary request is out and whose brief
 never came keeps one reload an hour after the writing burst (the request is never sent again); a manual one stops
@@ -4775,8 +4789,8 @@ old turns, another run and a replaced command cannot supply that proof.
 Broker mutations stage and durably publish the exact run object; async rollback must not
 restore another family's state. Disable parks families; Clear deliberately discards the
 broker's retained history/fences. Dormant families are bounded (16 / seven days). Retirement
-and browser close are separate: a sleeping worker becomes eligible for page reuse after two
-quiet minutes and page closure after five (§14), while remaining available for revival by its
+and browser close are separate: a worker that reported a result can release its background
+page on the next safe pass (§14), while remaining available for revival by its
 exact conversation id. A context-limited sleeper retaining an unresolved current turn is not a
 reuse/close candidate until that turn resolves. Compact & Resume transfers every active and parked
 fleet of that prime

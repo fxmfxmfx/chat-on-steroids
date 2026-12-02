@@ -5236,7 +5236,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       }
       if (result.status === 'rejected') {
         noticeMarkedReplacement(id, checkpointToken, 'commit rejected');
-        if (await abortRejectedResume(checkpointToken, result.reason)) {
+        if (!result.conflictingDestination && await abortRejectedResume(checkpointToken, result.reason)) {
           const refused = commands.find(
             (candidate) => candidate.spec.type === 'resume' && candidate.spec.token === checkpointToken
           );
@@ -6358,7 +6358,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     // The one moment at which the queued command and the conversation it became are
     // both in hand, and so the only chance to name that chat after the work rather
     // than after the bootstrap prompt about to be typed into it.
-    const opened = status === 'sent' ? await commandOrigin(id) : null;
+    const opened = status === 'sent' && ownedCommand.spec.type !== 'resume' ? await commandOrigin(id) : null;
     if (conversation && opened) {
       await noteChatOrigin(conversation, opened).catch((err: Error) =>
         logWarn(`could not record the origin of a fresh chat: ${err.message}`)
@@ -6445,6 +6445,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           return json(res, 503, { error: 'resume_commit_retryable', retryable: true }, origin);
         }
         if (result.status === 'rejected') {
+          if (result.conflictingDestination) {
+            return json(res, 409, { error: 'destination_message_conflict' }, origin);
+          }
           const state = continuationByToken(command.spec.token);
           if (state?.state === 'committing' || state?.state === 'committed') {
             // Once the WAL/session commit is non-abortable, a conflicting/lost ACK cannot turn
@@ -6475,6 +6478,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           };
         } else {
           if (result.status === 'committed') armResumedChat(command.spec.sessionId, result.conversationId);
+          const resumeOrigin = await specOrigin(command.spec);
+          if (resumeOrigin) await noteChatOrigin(result.conversationId, resumeOrigin).catch((err: Error) =>
+            logWarn(`could not record the origin of a resumed chat: ${err.message}`)
+          );
           receipt = {
             id,
             client: client || command.owner,
@@ -6588,7 +6595,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       } else {
         const why = error ? `the browser could not start the chat — ${error}` : 'the browser could not start the chat';
         try {
-          const aborted = await abortContinuationNow(command.spec.token, why);
+          const aborted = await abortContinuationNow(command.spec.token, why,
+            ['not-attempted', 'attempted-unresolved', 'dispatched-unresolved']);
           const afterAbort = continuationByToken(command.spec.token);
           if (!aborted && afterAbort?.state !== 'aborted') {
             if (afterAbort?.state === 'committing' || afterAbort?.state === 'committed') {
@@ -8993,6 +9001,16 @@ function armResumedChat(sessionId: string, conversationId: string): void {
   logInfo(`bridge: resumed chat ${conversationId} armed — expecting its first attributed call`);
 }
 
+/** Project a confirmed rebind after local recovery, without treating old history as fresh work. */
+export async function publishRecoveredResume(sessionId: string, conversationId: string, receivedAt?: number): Promise<void> {
+  const now = Date.now();
+  if (receivedAt !== undefined && receivedAt <= now && now - receivedAt < CHAT_SILENCE_MS && !activeUntil.has(conversationId)) {
+    grantActivity(conversationId, sessionId, receivedAt);
+    logInfo(`bridge: recovered resume ${conversationId} armed from its confirmed send`);
+  }
+  await noteChatOrigin(conversationId, { kind: 'resume', fromSessionId: sessionId, agentId: null, task: '' });
+}
+
 /** A real return lifts the persisted dismissal. Reuse the unfinished turn's last
  * exact work timestamp, never treat polling/replayed history as fresh model work. */
 async function restoreReturnedPageActivity(conversationId: string, sessionId: string): Promise<void> {
@@ -10487,7 +10505,7 @@ function noticeRefusal(key: string, message: string): void {
 
 /**
  * Idle app-owned pages are a reusable resource, independent of durable chat/worker life.
- * Two minutes gives follow-ups a warm page; five minutes releases an unused renderer.
+ * Ordinary pages get a reuse window. Settled workers can release their pages promptly.
  * The extension still proves the exact document has no draft or generation before closing.
  */
 async function browserTabPolicy(openConversations: Set<string>) {
@@ -10500,7 +10518,7 @@ async function browserTabPolicy(openConversations: Set<string>) {
     openConversations.has(row.conversationId)).map(row => row.conversationId!));
   for (const id of [...supersededSourceConversations(), ...closableWorkerConversations(0)]) if (openConversations.has(id)) managed.add(id);
   for (const agent of swarmState().agents) if (agent.conversationId && openConversations.has(agent.conversationId)) managed.add(agent.conversationId);
-  const protectedChats = new Set(nonDiscardableAgentConversations());
+  const protectedChats = new Set<string>();
   for (const entry of pendingContinuations()) protectedChats.add(entry.from);
   // Recorder history can restore an unclosed old turn. Only the existing live-work grant,
   // running tools, automation/broker obligation and fresh page proof protect pruning.
@@ -10515,6 +10533,9 @@ async function browserTabPolicy(openConversations: Set<string>) {
       summaries.some(source => source.id === row.decisionSourceSessionId && source.conversationId !== row.conversationId)));
   for (const row of cancelledDecisionClaims) managed.add(row.conversationId!);
   for (const row of inputs) if (!row.sessionId && row.purpose !== 'decision' && row.deliveredAt !== undefined && row.conversationId && openConversations.has(row.conversationId)) managed.add(row.conversationId);
+  for (const row of summaries) {
+    if (row.conversationId && (row.origin?.kind === 'resume' || row.lastCommittedResumeHandoffId)) managed.delete(row.conversationId);
+  }
   for (const id of managed) if (runningToolCalls(id) > 0 || goalActiveFor(id)) protectedChats.add(id);
   for (const row of inputs) {
     if (!['queued', 'browser', 'decision'].includes(row.state)) continue;
@@ -10547,6 +10568,8 @@ async function browserTabPolicy(openConversations: Set<string>) {
   }
   for (const row of inputs) note(row.conversationId, row.deliveredAt);
   for (const row of cancelledDecisionClaims) note(row.conversationId, row.sendAuthorizedAt ?? row.offeredAt ?? row.createdAt);
+  // An assignment may have woken its worker while the session/outbox reads yielded.
+  for (const id of nonDiscardableAgentConversations()) protectedChats.add(id);
   const blocked = [...managed].filter(isChatBlocked);
   for (const id of blocked) {
     protectedChats.delete(id);
@@ -10566,9 +10589,12 @@ async function browserTabPolicy(openConversations: Set<string>) {
   // later authored follow-up supersedes that cancellation and retains the waiting chat.
   for (const [id, row] of latestDesktopReceipt)
     if ((row.opening || !row.sessionId) && row.state === 'cancelled' && managed.has(id)) terminal.add(id);
+  const settledWorkers = new Set<string>();
   for (const id of managed) {
     const agent = agentInfoForOwnedConversation(id);
-    if (agent?.role === 'worker' && !agent.revivable && (agent.state === 'finished' || agent.state === 'failed')) terminal.add(id);
+    if (agent?.role !== 'worker') continue;
+    if (!agent.revivable && (agent.state === 'finished' || agent.state === 'failed')) terminal.add(id);
+    if (agent.state === 'sleeping' && !agent.silenceParked && typeof agent.result === 'string') settledWorkers.add(id);
   }
   const idle = [...terminal].filter(id => !protectedChats.has(id) &&
     lastActivity.has(id) && Date.now() - lastActivity.get(id)! >= 120_000);
@@ -10583,7 +10609,7 @@ async function browserTabPolicy(openConversations: Set<string>) {
     return row?.activeTurnId === null && Math.max(row.lastTurnEndAt ?? 0, row.lastAssistantFinalAt ?? 0) > 0;
   });
   const quietFor = (id: string, ms: number) => Date.now() - lastActivity.get(id)! >= ms;
-  const idlePages = available.filter(id => quietFor(id, 300_000));
+  const idlePages = available.filter(id => settledWorkers.has(id) || quietFor(id, 300_000));
   return {
     idleReuseAfterMs: 120_000,
     idleCloseAfterMs: 300_000,
@@ -11296,6 +11322,22 @@ async function inspectOwedCompactions(now: number): Promise<boolean> {
 
   let queued = false;
   for (const entry of owed.values()) {
+    const receipt = entry.destinationSend;
+    if (receipt.state === 'sent' && receipt.conversationId && receipt.messageId) {
+      // The exact bootstrap is already durable. A local rebind retry needs no tab or Send.
+      const result = await commitContinuationResult(entry.token, receipt.conversationId);
+      if (result.status === 'committed' || result.status === 'already-committed') {
+        const command = commands.find(candidate => candidate.spec.type === 'resume' && candidate.spec.token === entry.token);
+        if (command) retire(command, 'the confirmed replacement message committed the continuation');
+        if (result.status === 'committed') await publishRecoveredResume(entry.sessionId, result.conversationId, receipt.receivedAt)
+          .catch(err => logWarn(`bridge: could not finish the recovered browser projection — ${String(err)}`));
+        queued = true;
+      } else if (result.status === 'rejected' && !result.conflictingDestination &&
+          await abortRejectedResume(entry.token, result.reason)) {
+        queued = true;
+      }
+      continue;
+    }
     const session = await getSession(entry.sessionId);
     if (session?.conversationId !== entry.from || session.browserRecoveryDismissedAt !== undefined) continue;
     if (entry.automatic && !automaticCompactionAllowed(await getSession(entry.sessionId))) {
@@ -13066,9 +13108,14 @@ function describe(command: Command, client: string | null, claimedSummary?: stri
 
 function drop(command: Command, why: string, options: { startTimedOut?: boolean } = {}): boolean {
   if (!commands.includes(command)) return false;
-  const automaticEntry = command.spec.type === 'resume' ? continuationByToken(command.spec.token) : null;
+  const resumeEntry = command.spec.type === 'resume' ? continuationByToken(command.spec.token) : null;
+  if (resumeEntry?.destinationSend.state === 'sent' &&
+      resumeEntry.state !== 'committed' && resumeEntry.state !== 'aborted') {
+    retire(command, 'its confirmed replacement is waiting for its local rebind');
+    return true;
+  }
   const automaticResume =
-    automaticEntry?.automatic === true && automaticEntry.state !== 'committing' && automaticEntry.state !== 'committed';
+    resumeEntry?.automatic === true && resumeEntry.state !== 'committing' && resumeEntry.state !== 'committed';
   if (automaticResume) {
     // Serialize retirement with redeem and destination permits. Release the old
     // unattempted claim first: a crash can retain its reclaimable old command,
@@ -13587,6 +13634,15 @@ function planCommandRestore(
     }
 
     const continuation = spec.type === 'resume' ? continuationByToken(spec.token) : null;
+    if (continuation?.state === 'committed' && continuation.to && continuation.destinationSend.state === 'sent' &&
+        continuation.destinationSend.conversationId === continuation.to) {
+      // Recovered before bridge startup: this transport already delivered its only Send.
+      if (persistedLeased && typeof raw.owner === 'string') {
+        plannedReceipts.push({ id: raw.id!, client: raw.owner.slice(0, 64), conversationId: continuation.to,
+          outcome: 'committed', committed: true, error: null, completedAt: now });
+      }
+      continue;
+    }
     const legacyAlreadyClaimed =
       version === 1 && continuation !== null &&
       (continuation.state === 'claimed' || continuation.state === 'committing' || continuation.state === 'committed');

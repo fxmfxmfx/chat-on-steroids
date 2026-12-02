@@ -168,6 +168,7 @@ export const SOURCE_UNDELIVERED_AFTER_MS = 15_000;
 export interface ContinuationDestinationCheckpoint extends ContinuationSendCheckpoint {
   /** Chat B, learned from the page that contains the marked bootstrap message. */
   conversationId: string | null;
+  receivedAt?: number;
 }
 
 /**
@@ -428,7 +429,7 @@ export type ContinuationCommitResult =
   | { status: 'committed'; conversationId: string }
   | { status: 'already-committed'; conversationId: string }
   | { status: 'retryable'; reason: string }
-  | { status: 'rejected'; reason: string };
+  | { status: 'rejected'; reason: string; conflictingDestination?: true };
 
 export interface ContinuationRecoveryHooks {
   /**
@@ -439,6 +440,7 @@ export interface ContinuationRecoveryHooks {
   repairPrimeTransfer?: (fromConversationId: string, toConversationId: string) => boolean;
   /** Whether a sub-agent fleet is led from this chat: only then is a missed move worth a word. */
   hasPrimeFleet?: (conversationId: string) => boolean;
+  onRecoveredResume?: (sessionId: string, conversationId: string, receivedAt?: number) => Promise<void>;
 }
 
 let recoveryHooks: ContinuationRecoveryHooks = {};
@@ -510,9 +512,21 @@ const manualWaitingTtlMs = (state: ContinuationState, requested: RequestedModel 
  * clock until it is asked for and AUTOMATIC_HANDOVER_TTL_MS from then.
  */
 const expired = (entry: Continuation, now = Date.now()): boolean =>
-  entry.automatic
+  !confirmedResumeDestination(entry) && (entry.automatic
     ? entry.askedAt !== null && now - entry.askedAt >= AUTOMATIC_HANDOVER_TTL_MS
-    : now - entry.touchedAt >= manualWaitingTtlMs(entry.state, entry.requestedModel);
+    : now - entry.touchedAt >= manualWaitingTtlMs(entry.state, entry.requestedModel));
+
+function confirmedResumeDestination(entry: ContinuationRecord): string | null {
+  const receipt = entry.destinationSend;
+  if ((entry.state !== 'claimed' && entry.state !== 'committing') ||
+      typeof entry.claimedBy !== 'string' || !entry.claimedBy || entry.claimedBy.length > 256 ||
+      typeof entry.handoffId !== 'string' || !/^[0-9a-z-]{8,64}$/i.test(entry.handoffId) ||
+      receipt?.state !== 'sent' || typeof receipt.messageId !== 'string' ||
+      !receipt.messageId.trim() || receipt.messageId.length > 200 ||
+      typeof receipt.conversationId !== 'string' || !/^[0-9a-f-]{8,64}$/i.test(receipt.conversationId) ||
+      receipt.conversationId === entry.from || (entry.to && entry.to !== receipt.conversationId)) return null;
+  return receipt.conversationId;
+}
 
 const isOpen = (entry: Continuation): boolean =>
   entry.state !== 'committed' && entry.state !== 'aborted' && !expired(entry);
@@ -1077,6 +1091,7 @@ export async function bindContinuationDestinationMessageNow(
   return withCheckpointLock(token, async () => {
     const entry = byToken.get(token);
     if (!entry || !entry.handoffId || conversationId === entry.from) return false;
+    if (entry.to && entry.to !== conversationId) return false;
     // Exact destination identity remains a proof after the transaction commits. A content
     // script can reload after B was durably attached but before it correlated the first tool
     // request; making `isOpen()` the first gate turned that harmless reload into an identity
@@ -1096,7 +1111,7 @@ export async function bindContinuationDestinationMessageNow(
     if (entry.destinationSend.state !== 'dispatched-unresolved') return false;
     await transitionNow(entry, (current) => ({
       ...current,
-      destinationSend: { state: 'sent', conversationId, messageId }
+      destinationSend: { state: 'sent', conversationId, messageId, receivedAt: Date.now() }
     }));
     return true;
   });
@@ -1559,7 +1574,7 @@ async function commitContinuationUnlocked(
   }
   if (entry.state === 'committed') {
     if (entry.to && entry.to !== toConversationId) {
-      return { status: 'rejected', reason: 'the continuation already committed to a different chat' };
+      return { status: 'rejected', reason: 'the continuation already committed to a different chat', conflictingDestination: true };
     }
     const committedTo = entry.to ?? toConversationId;
     if (entry.handoffId) {
@@ -1578,12 +1593,15 @@ async function commitContinuationUnlocked(
   }
   if (entry.state === 'committing') {
     if (entry.to !== toConversationId) {
-      return { status: 'rejected', reason: 'another replacement chat already owns the commit' };
+      return { status: 'rejected', reason: 'another replacement chat already owns the commit', conflictingDestination: true };
     }
     return reconcileCommitting(entry, toConversationId);
   }
   if (!isOpen(entry) || (entry.state !== 'awaiting-chat' && entry.state !== 'claimed')) {
     return { status: 'rejected', reason: 'the continuation is not ready to commit' };
+  }
+  if (entry.destinationSend.state === 'sent' && entry.destinationSend.conversationId !== toConversationId) {
+    return { status: 'rejected', reason: 'the replacement chat differs from the confirmed send destination', conflictingDestination: true };
   }
 
   try {
@@ -1612,7 +1630,7 @@ export async function commitContinuationResult(
   const locked = commitLocks.get(token);
   if (locked) {
     if (locked.to !== toConversationId) {
-      return { status: 'rejected', reason: 'another replacement chat already owns the commit' };
+      return { status: 'rejected', reason: 'another replacement chat already owns the commit', conflictingDestination: true };
     }
     return locked.promise;
   }
@@ -1770,7 +1788,7 @@ export async function restoreContinuations(snapshot: ContinuationSnapshot | null
       !validStates.has(raw.state) ||
       !Number.isFinite(raw.openedAt) ||
       ((raw.state === 'committed' || raw.state === 'aborted') && now - lastTouchedAt >= retentionMs) ||
-      (raw.automatic !== true && now - lastTouchedAt >= retentionMs)
+      (raw.automatic !== true && now - lastTouchedAt >= retentionMs && !confirmedResumeDestination(raw))
     ) {
       continue;
     }
@@ -1822,7 +1840,11 @@ export async function restoreContinuations(snapshot: ContinuationSnapshot | null
               messageId:
                 typeof raw.destinationSend.messageId === 'string'
                   ? raw.destinationSend.messageId.slice(0, 200)
-                  : null
+                  : null,
+              ...(raw.destinationSend.state === 'sent' && typeof raw.destinationSend.receivedAt === 'number' &&
+                  Number.isFinite(raw.destinationSend.receivedAt) && raw.destinationSend.receivedAt >= raw.openedAt &&
+                  raw.destinationSend.receivedAt <= now
+                ? { receivedAt: raw.destinationSend.receivedAt } : {})
             }
           : { state: 'not-attempted', conversationId: null, messageId: null },
       error: typeof raw.error === 'string' ? raw.error : null
@@ -1833,6 +1855,7 @@ export async function restoreContinuations(snapshot: ContinuationSnapshot | null
       entry.askedAt = typeof raw.askedAt === 'number' && Number.isFinite(raw.askedAt) ? raw.askedAt : now;
     }
     const waitingExpired = entry.state !== 'committed' && entry.state !== 'aborted' && expired(entry, now);
+    const invalidReceipt = entry.destinationSend.state === 'sent' && !confirmedResumeDestination(raw);
     let handoffProvenanceConflict = false;
     if (entry.handoffId) {
       try {
@@ -1891,10 +1914,10 @@ export async function restoreContinuations(snapshot: ContinuationSnapshot | null
         entry.error = null;
         logInfo(`continuation ${entry.token.slice(0, 8)} recovered after durable commit`);
       } else if (entry.state === 'committing' && session && session.conversationId === entry.from) {
-        if (!entry.handoff) {
+        if (invalidReceipt || !entry.handoff) {
           entry.state = 'aborted';
           entry.to = null;
-          entry.error = handoffProvenanceConflict
+          entry.error = invalidReceipt ? 'The replacement chat receipt could not be verified.' : handoffProvenanceConflict
             ? 'The saved handoff belongs to a different continuation.'
             : 'The saved handoff could not be recovered.';
           cancelPrimeTransfer(entry.from);
@@ -1925,7 +1948,11 @@ export async function restoreContinuations(snapshot: ContinuationSnapshot | null
         cancelPrimeTransfer(entry.from);
       }
     } else if (entry.state !== 'aborted') {
-      if (waitingExpired) {
+      if (invalidReceipt) {
+        entry.state = 'aborted';
+        entry.error = 'The replacement chat receipt could not be verified.';
+        cancelPrimeTransfer(entry.from);
+      } else if (waitingExpired) {
         // Terminal records are retained up to 2× TTL so duplicate/replayed acknowledgements can
         // still be answered consistently, but a nonterminal wait gets only the actual 10-minute
         // lifetime. In particular, never mint a fresh prime-transfer lease on restart.
@@ -1958,6 +1985,21 @@ export async function restoreContinuations(snapshot: ContinuationSnapshot | null
       }
     }
     byToken.set(entry.token, entry);
+  }
+
+  // The page can die after reporting its exact bootstrap while the session is still attached
+  // to A. The durable receipt already names B; retry the local rebind without another page Send
+  // or depending on the browser to replay the same observation.
+  for (const entry of byToken.values()) {
+    const destination = confirmedResumeDestination(entry);
+    if (!destination || !entry.handoff) continue;
+    const result = await commitContinuationResult(entry.token, destination);
+    if (result.status === 'retryable' || result.status === 'rejected') {
+      logWarn(`continuation ${entry.token.slice(0, 8)} could not recover its confirmed destination — ${result.reason}`);
+    } else if (result.status === 'committed') {
+      await recoveryHooks.onRecoveredResume?.(entry.sessionId, destination, entry.destinationSend.receivedAt)
+        .catch(err => logWarn(`continuation ${entry.token.slice(0, 8)} could not finish its recovered browser projection — ${String(err)}`));
+    }
   }
   try {
     await changedNow();

@@ -63,6 +63,7 @@ const {
   bindContinuationDestinationMessageNow,
   claimContinuationNow,
   commitContinuation,
+  commitContinuationResult,
   compactingConversation,
   continuationByToken,
   continuationForSession,
@@ -719,6 +720,32 @@ describe('committing', () => {
     expect(await bindContinuationDestinationMessageNow(token, CHAT_B, 'another-message')).toBe(false);
   });
 
+  it('lets only the destination named by the durable send receipt commit', async () => {
+    const { sessionId, token } = await readyContinuation();
+    await claimContinuationNow(token, 'tab-1');
+    expect((await beginContinuationDestinationSendNow(token))?.allowed).toBe(true);
+    expect(await dispatchContinuationDestinationSendNow(token)).toBe(true);
+    expect(await bindContinuationDestinationMessageNow(token, CHAT_B, 'resume-message-b')).toBe(true);
+
+    expect(await commitContinuation(token, CHAT_C)).toBe(false);
+    expect(await attachedChat(sessionId)).toBe(CHAT_A);
+    expect(await commitContinuation(token, CHAT_B)).toBe(true);
+  });
+
+  it('keeps another chat from stamping a receipt after the commit decision selected its destination', async () => {
+    const { token } = await readyContinuation();
+    await claimContinuationNow(token, 'tab-1');
+    expect((await beginContinuationDestinationSendNow(token))?.allowed).toBe(true);
+    expect(await dispatchContinuationDestinationSendNow(token)).toBe(true);
+    vi.spyOn(store, 'getSession').mockRejectedValueOnce(new Error('temporary meta read failure'));
+    expect((await commitContinuationResult(token, CHAT_B)).status).toBe('retryable');
+    expect(continuationByToken(token)).toMatchObject({ state: 'committing', to: CHAT_B });
+
+    expect(await bindContinuationDestinationMessageNow(token, CHAT_C, 'foreign-resume')).toBe(false);
+    expect(await bindContinuationDestinationMessageNow(token, CHAT_B, 'resume-message-b')).toBe(true);
+    expect(await commitContinuation(token, CHAT_B)).toBe(true);
+  });
+
   it('hands an armed replacement dispatch back on proof that nothing left the page, never once sent', async () => {
     // 2026-09-02: the brief landed in the replacement chat and the user's Escape emptied the
     // composer in the same instant. The armed dispatch then sat for its six hours.
@@ -1287,6 +1314,48 @@ describe('the swarm handover', () => {
 });
 
 describe('restart lifetime recovery', () => {
+  it.each([0, CONTINUATION_TTL_MS * 3])('finishes a confirmed destination from disk without the browser after %d ms', async downtime => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const destination = downtime === 0 ? 'd1d1d1d1-2222-4333-8444-555555555555' : 'd2d2d2d2-2222-4333-8444-555555555555';
+    const { sessionId, token } = await readyContinuation();
+    await claimContinuationNow(token, 'tab-1');
+    expect((await beginContinuationDestinationSendNow(token))?.allowed).toBe(true);
+    expect(await dispatchContinuationDestinationSendNow(token)).toBe(true);
+    expect(await bindContinuationDestinationMessageNow(token, destination, 'resume-message-b')).toBe(true);
+    const snapshot = snapshotContinuations();
+    expect(await attachedChat(sessionId)).toBe(CHAT_A);
+
+    vi.setSystemTime(Date.now() + downtime);
+    resetContinuationsForTests();
+    const onRecoveredResume = vi.fn(async () => {});
+    setContinuationRecoveryHooks({ onRecoveredResume });
+    await restoreContinuations(snapshot);
+    expect(await attachedChat(sessionId)).toBe(destination);
+    expect(continuationByToken(token)).toMatchObject({
+      state: 'committed', to: destination, destinationSend: { state: 'sent', messageId: 'resume-message-b' }
+    });
+    expect(onRecoveredResume).toHaveBeenCalledExactlyOnceWith(sessionId, destination, snapshot.entries[0]!.destinationSend?.receivedAt);
+    expect(await commitContinuation(token, destination)).toBe(true);
+    expect((await getSession(sessionId))?.chatIds).toEqual([CHAT_A, destination]);
+  });
+
+  it('does not attempt a local rebind from a malformed destination receipt on restart', async () => {
+    const { sessionId, token } = await readyContinuation();
+    await claimContinuationNow(token, 'tab-1');
+    expect((await beginContinuationDestinationSendNow(token))?.allowed).toBe(true);
+    expect(await dispatchContinuationDestinationSendNow(token)).toBe(true);
+    expect(await bindContinuationDestinationMessageNow(token, CHAT_B, 'resume-message-b')).toBe(true);
+    const snapshot = snapshotContinuations();
+
+    resetContinuationsForTests();
+    const rebind = vi.spyOn(store, 'rebindSession');
+    await restoreContinuations(snapshot);
+    expect(rebind).not.toHaveBeenCalled();
+    expect(await attachedChat(sessionId)).toBe(CHAT_A);
+    expect(continuationByToken(token)?.state).toBe('aborted');
+    expect(resumeOpeningChat()).toBe(false);
+  });
+
   it('gives up an automatic handover that never lands, so the source chat gets its tools back', async () => {
     vi.useFakeTimers();
     const summary = await createSession({ title: 'stuck auto handover', conversationId: CHAT_A });

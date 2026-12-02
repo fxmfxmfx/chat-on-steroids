@@ -177,6 +177,14 @@ History is recorded locally and kept until you delete a chat; recording can't be
 - **Telegram commands:** `/status` lists what is running or waiting for you. `/stop`, `/pause` and `/resume` act on a chat of yours (reply to its notification to name it; a bare command works when only one chat is meant). Under an approval you can press **Deny**. **Allowing something from the phone does not exist.**
 - **Replies as messages** are off by default. If you turn on **Let replies send messages to chats**, a reply to a notification goes to that chat as your message, and ChatGPT may then run tools on this computer. Anyone who can use your Telegram account could do the same.
 
+#### Telegram topics
+
+Enable **Threaded mode** for your existing bot in @BotFather (under its bot settings). In CoS, enable **Include chat names and answers** and, if you want to send instructions, **Let replies send messages to chats**. Send `/topics` to the linked bot. Active chats and newly created chats get their own native topics in your private conversation with the bot. To open an older chat, use `/chats` and select it. No group or second bot is needed.
+
+Inside a linked topic, send ordinary text to talk to that specific CoS chat. Messages sent from CoS and recorded assistant replies appear there too. While an answer is being recorded, the bot can show a temporary streaming preview. Use `/stop`, `/pause`, `/resume`, `/status` and `/history` in the topic; history retrieves up to 20 recent recorded messages. To start a new chat, send `/new your message` in General or in a new, unlinked topic. New chats use the app's normal default model and send queue.
+
+Topic synchronization is a separate opt-in from phone notifications: it shares chat text even when quiet hours are on or you are at the computer. Existing history is not automatically uploaded. `/topics off` stops synchronization without deleting topics, and disabling **Include chat names and answers** also turns it off. Messages already sent remain in Telegram. Topic mappings survive CoS restarts and conversation rebinds. CoS must be running to process new instructions; stale Telegram updates are ignored. Workers, attachments, voice messages and remote approval grants are not supported in topics.
+
 ### Steps for you
 
 When ChatGPT needs something only you can do (a sign-in, a USB key, a command it must not run), it hands you a **step for you**. It appears in the chat and above the message box with the exact command, the folder and the files it expects. Run it yourself in your own terminal, then press **Mark as done** or **Skip**; ChatGPT is told which. Chat On Steroids never runs or checks the command.

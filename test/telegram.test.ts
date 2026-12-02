@@ -1,12 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createTelegram, isTelegramToken, type TelegramLink, type TelegramReply } from '../src/main/telegram.js';
 import { statusChatsFrom, telegramStatus } from '../src/main/telegram-status.js';
+import type { TopicEvent } from '../src/main/telegram-topics.js';
 
 const TOKEN = '123456789:AAbbCCddEEffGGhhIIjjKKllMMnnOOppQQ1';
 const ME = 4242, STRANGER = 777;
 
 /** A scripted Telegram: getUpdates hands out what tests queue, then waits like a long poll. */
-function fakeTelegram(options: { token?: string | null; link?: TelegramLink | null; now?: () => number } = {}) {
+function fakeTelegram(options: { token?: string | null; link?: TelegramLink | null; now?: () => number; topics?: boolean; topicState?: unknown } = {}) {
   const calls: Array<{ method: string; params: Record<string, any> }> = [];
   const batches: Array<TelegramReply | Error> = [];
   let waiting: ((reply: TelegramReply | Error) => void) | null = null;
@@ -23,11 +24,16 @@ function fakeTelegram(options: { token?: string | null; link?: TelegramLink | nu
   const chats = vi.fn(async () => [] as Array<{ sessionId: string; title: string; working: boolean; approval: boolean; automation: 'Goal' | 'Loop' | null; own?: boolean; paused?: boolean }>);
   const details = vi.fn(() => false);
   const lastAnswer = vi.fn(async (_id: string) => 'Latest recorded reply');
+  let topicState: unknown = options.topicState ?? null;
+  const topicEvents = new Map<string, TopicEvent[]>();
+  const createChat = vi.fn(async (_text: string): Promise<{ sessionId: string } | 'off' | 'failed'> => ({ sessionId: 'new-session' }));
+  let threadId = 200;
   let messageId = 1000;
   let polls = 0;
   const now = options.now ?? (() => Date.now());
   const replies: Record<string, (params: Record<string, any>) => TelegramReply> = {
-    getMe: () => ({ ok: true, result: { username: 'cos_test_bot', is_bot: true } }),
+    getMe: () => ({ ok: true, result: { username: 'cos_test_bot', is_bot: true, has_topics_enabled: options.topics === true } }),
+    createForumTopic: () => ({ ok: true, result: { message_thread_id: ++threadId } }),
     sendMessage: () => ({ ok: true, result: { message_id: ++messageId } }),
     answerCallbackQuery: () => ({ ok: true }),
     editMessageText: () => ({ ok: true })
@@ -58,6 +64,13 @@ function fakeTelegram(options: { token?: string | null; link?: TelegramLink | nu
     details,
     chats,
     lastAnswer,
+    topicStore: options.topics ? {
+      initial: topicState,
+      save: async value => { topicState = structuredClone(value); },
+      events: async (id, from) => (topicEvents.get(id) ?? []).filter(e => e.seq >= from),
+      history: async id => topicEvents.get(id) ?? [],
+      createChat
+    } : undefined,
     deny,
     targets,
     act,
@@ -73,7 +86,8 @@ function fakeTelegram(options: { token?: string | null; link?: TelegramLink | nu
   const button = (from: number, data: string) => ({ update_id: update++, callback_query: { id: `q${update}`, data, from: { id: from },
     message: { message_id: 55, chat: { id: ME }, text: 'A chat is waiting for you.' } } });
   return {
-    bot, calls, logs, changes, deny, replies, targets, act, steer, chats, details, lastAnswer,
+    bot, calls, logs, changes, deny, replies, targets, act, steer, chats, details, lastAnswer, createChat, topicEvents,
+    get topicState() { return topicState; },
     /** The id Telegram gave the last message the bot sent. */
     get lastMessageId() { return messageId; },
     get link() { return link; },
@@ -92,6 +106,76 @@ let current: ReturnType<typeof fakeTelegram> | null = null;
 afterEach(() => { current?.bot.stop(); current = null; });
 
 const linked = (): TelegramLink => ({ userId: ME, chatId: ME, userName: '@me', botName: '@cos_test_bot', linkedAt: 1 });
+
+describe('native private chat topics', () => {
+  const row = (sessionId: string) => ({ sessionId, title: sessionId, working: true, approval: false, automation: null });
+  it('routes plain messages, commands, history and notifications to the exact durable thread', async () => {
+    let telegram = current = fakeTelegram({ link: linked(), topics: true });
+    telegram.details.mockReturnValue(true);
+    telegram.chats.mockResolvedValue([row('a'), row('b'), { ...row('worker'), own: false }]);
+    telegram.bot.start();
+    telegram.queue(telegram.message(ME, '/topics'));
+    await telegram.settled();
+    await telegram.bot.syncTopics();
+    expect(telegram.sent('createForumTopic').map(p => p.name)).toEqual(['a', 'b']);
+    telegram.queue(telegram.message(ME, 'continue a', { message_thread_id: 201 }),
+      telegram.message(ME, '/stop', { message_thread_id: 202 }),
+      telegram.message(STRANGER, 'foreign', { message_thread_id: 201 }),
+      telegram.message(ME, '/stop', { message_thread_id: 999 }),
+      telegram.message(ME, 'unbound', { message_thread_id: 999 }));
+    await telegram.settled();
+    expect(telegram.steer.mock.calls).toEqual([['a', 'continue a']]);
+    expect(telegram.act.mock.calls).toEqual([['stop', 'b']]);
+    expect(telegram.targets).not.toHaveBeenCalled();
+    expect(await telegram.bot.send('approval for b', { sessionId: 'b', cardId: 'approval' })).toBe(true);
+    expect(telegram.sent().at(-1)).toMatchObject({ text: 'approval for b', message_thread_id: 202 });
+    expect(telegram.sent().at(-1)?.reply_markup.inline_keyboard[0][0].text).toBe('Deny');
+    const saved = telegram.topicState;
+    telegram.bot.stop();
+    telegram = current = fakeTelegram({ link: linked(), topics: true, topicState: saved });
+    telegram.details.mockReturnValue(true);
+    telegram.chats.mockResolvedValue([row('a'), row('b')]);
+    telegram.topicEvents.set('a', [{ seq: 1, origin: 1, time: Date.now(), kind: 'assistant', text: 'Recorded answer' }]);
+    telegram.bot.start();
+    await telegram.bot.syncTopics();
+    expect(telegram.sent('createForumTopic')).toEqual([]);
+    telegram.queue(telegram.message(ME, '/history', { message_thread_id: 201 }),
+      telegram.message(ME, 'after restart', { message_thread_id: 202 }));
+    await telegram.settled();
+    expect(telegram.steer.mock.calls).toEqual([['b', 'after restart']]);
+    expect(telegram.sent().some(p => p.message_thread_id === 201 && String(p.text).includes('Recent recorded history:'))).toBe(true);
+  });
+
+  it('opens older sessions from the menu, binds explicitly created topics, and honors the existing send switch', async () => {
+    const telegram = current = fakeTelegram({ link: linked(), topics: true });
+    telegram.details.mockReturnValue(true);
+    telegram.chats.mockResolvedValue([{ ...row('old'), working: false }]);
+    telegram.bot.start();
+    telegram.queue(telegram.message(ME, '/topics'), telegram.message(ME, '/chats'));
+    await telegram.settled();
+    await telegram.bot.syncTopics();
+    expect(telegram.sent('createForumTopic')).toEqual([]);
+    const select = telegram.sent().at(-1)?.reply_markup.inline_keyboard[0][0].callback_data;
+    telegram.queue(telegram.button(ME, select));
+    await telegram.settled();
+    expect(telegram.sent('createForumTopic')).toEqual([{ chat_id: ME, name: 'old' }]);
+    expect(telegram.sent().at(-1)?.reply_markup.inline_keyboard[0][0]).toEqual({ text: 'Open topic', url: 'https://t.me/cos_test_bot/201' });
+    telegram.createChat.mockResolvedValueOnce('off');
+    telegram.queue(telegram.message(ME, '/new denied', { message_thread_id: 400 }));
+    await telegram.settled();
+    expect(telegram.sent().at(-1)?.text).toContain('Sending messages to chats from Telegram is off');
+    telegram.queue(telegram.message(ME, '/new first prompt', { message_thread_id: 400 }));
+    await telegram.settled();
+    telegram.chats.mockResolvedValue([row('new-session')]);
+    await telegram.bot.syncTopics();
+    telegram.queue(telegram.message(ME, 'second prompt', { message_thread_id: 400 }),
+      telegram.message(ME, '/new should not create another', { message_thread_id: 400 }));
+    await telegram.settled();
+    expect(telegram.createChat.mock.calls).toEqual([['denied'], ['first prompt']]);
+    expect(telegram.steer.mock.calls).toEqual([['new-session', 'second prompt']]);
+    expect(telegram.sent('createForumTopic')).toHaveLength(1);
+  });
+});
 
 it('knows a bot token from @BotFather when it sees one', () => {
   expect(isTelegramToken(TOKEN)).toBe(true);

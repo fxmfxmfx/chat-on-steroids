@@ -9,6 +9,7 @@ import { requestSessionFinishGoal, setFinishNotifier } from './session/finish.js
  */
 
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { app, Notification, BrowserWindow, ipcMain, Menu, Tray, nativeImage, nativeTheme, net, powerMonitor, powerSaveBlocker, screen, session } from 'electron';
 import { createKeepAwake, installKeepAwake } from './keep-awake.js';
 import { getConfig, initConfigPath, loadConfig } from './config.js';
@@ -36,7 +37,8 @@ import { unifiedExecManager } from './codex/manager.js';
 import { workspaceTerminalsExited } from './workspace-terminal.js';
 import { getSecret, initSecretsPath, keychainReadPending } from './secrets.js';
 import { installPhonePush, pushToPhone } from './phone-push.js';
-import { noteAutomationChanged, startTelegram, stopTelegram, telegramDestination } from './telegram-app.js';
+import { noteAutomationChanged, startTelegram, stopTelegram, syncTelegramTopics, telegramDestination } from './telegram-app.js';
+import { projectTopicEvent } from './telegram-topics.js';
 import { statusChatsFrom } from './telegram-status.js';
 import { approvalCardView, requestApprovalAnswer } from './approval-wait.js';
 import { createSoundReadiness, installSoundCues, soundCue, soundQuietHours } from './sound-cues.js';
@@ -47,7 +49,7 @@ import { executableFingerprint, initKeychainNotice } from './keychain-notice.js'
 import { pluginManager } from './plugins/manager.js';
 import { onSessionAutomationChange, sessionActivityExpiresAt, sessionControlsFor, sessionHoldsTurn, setBrowserOpener, setBrowserWorkArea, setSessionAutomation, shutdownBridge, startBridge, stopSessionTurn } from './bridge.js';
 import { setStuckNotifier } from './stuck-notice.js';
-import { flushSessions, getSession, getSessionOrNullIfMissing, initSessionStore, listSessions, readRecentEvents, setRecordingStorageLimit } from './session/store.js';
+import { flushSessions, getSession, getSessionOrNullIfMissing, initSessionStore, listSessions, readEvents, readRecentEvents, readOverflowText, setRecordingStorageLimit } from './session/store.js';
 import { runDueSchedules, safeFailureReason, type RunnerDeps } from './scheduled-runs.js';
 import { deliveryProof, enqueueInput, listInputs } from './session/input.js';
 import { createTurnNotifier } from './turn-notifications.js';
@@ -585,6 +587,7 @@ void app.whenReady().then(async () => {
   });
   // Telegram's pause stands only until the person's own control changes the switch (#1990).
   onSessionAutomationChange((sessionId, on, from) => { if (from !== 'Telegram') noteAutomationChanged(sessionId, on); });
+  onSessionChange(change => syncTelegramTopics(change.sessionIds ?? []));
   // A Telegram bot of the person's own, as a second phone destination (#1934): outgoing requests only.
   void startTelegram({
     fetch: (url, init) => net.fetch(url, init),
@@ -595,7 +598,32 @@ void app.whenReady().then(async () => {
       const [answer] = await readRecentEvents(id, 1, { kinds: ['assistant_message'], acceptEvent: event => event.kind === 'assistant_message' && event.final && !event.retracted });
       return answer?.kind === 'assistant_message' ? answer.message.text : null;
     },
+    topicEvents: async (id, from, since) => {
+      const events = await readEvents(id, { from, kinds: ['user_message', 'assistant_message'] });
+      return Promise.all(events.map(async event => {
+        const projected = projectTopicEvent(event);
+        if (projected.time >= since && projected.kind === 'assistant' && event.kind === 'assistant_message' && event.message.assetId) {
+          projected.text = await readOverflowText(id, event.message.assetId).catch(() => null) ?? projected.text;
+        }
+        return projected;
+      }));
+    },
+    topicHistory: async id => (await readRecentEvents(id, 20, {
+      kinds: ['user_message', 'assistant_message'],
+      acceptEvent: event => event.kind === 'user_message' ? !event.automatic && event.inputDelivery !== 'offered'
+        : event.kind === 'assistant_message' && event.final && !event.retracted
+    })).map(event => projectTopicEvent(event, true)),
+    createChat: async text => {
+      if (({ ...DEFAULT_PHONE_PUSH, ...getConfig().ui.phonePush }).telegramSteer !== true) return 'off';
+      const input = await sendDesktopInput({ id: randomUUID(), sessionId: null, text, mode: 'auto', dueAt: Date.now(),
+        model: null, reasoningEffort: null, authoredSource: 'text', via: 'telegram' });
+      return input.state === 'failed' || !input.sessionId ? 'failed' : { sessionId: input.sessionId };
+    },
     chats: async () => statusChatsFrom(await listSessions(),
+      { goal: goalSwitchFor, card: approvalCardView, activityExpiresAt: sessionActivityExpiresAt,
+        held: sessionHoldsTurn }, Date.now()),
+    topicChats: async ids => statusChatsFrom(ids === undefined ? await listSessions() :
+      (await Promise.all(ids.map(id => getSession(id).catch(() => null)))).filter(row => row !== null),
       { goal: goalSwitchFor, card: approvalCardView, activityExpiresAt: sessionActivityExpiresAt,
         held: sessionHoldsTurn }, Date.now()),
     // Phase 2 (2026-10-31): the app's own Stop and Goal/Loop switch, and the composer's send path.

@@ -81,6 +81,8 @@ Create a bot with @BotFather, paste its token, and send the shown code to it. No
 
 <img src="docs/images/telegram-link.png" alt="Linking Telegram: send the shown /start code to your own bot" />
 
+For a separate native Telegram topic for each CoS chat, enable Threaded mode in @BotFather and send `/topics` to your linked bot. Chat text is mirrored only after you opt in; send messages directly in the corresponding topic or use `/new <message>` to start another chat. See [Telegram topics setup](docs/setup.md#telegram-topics).
+
 </td>
 <td width="50%" valign="top">
 

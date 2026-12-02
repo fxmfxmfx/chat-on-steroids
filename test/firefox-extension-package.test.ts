@@ -89,6 +89,28 @@ describe('Firefox companion packaging groundwork', () => {
     expect(await fs.readFile(path.join(extensionRoot, 'manifest.json'), 'utf8')).toBe(sourceManifestText);
   });
 
+  it('stages Firefox from the installed app’s stamped companion instead of the checkout', async () => {
+    const source = path.join(releaseRoot, `packaged-companion-test-${randomUUID()}`);
+    const target = path.join(releaseRoot, `firefox-extension-test-${randomUUID()}`);
+    staged.push(source, target);
+    await fs.cp(extensionRoot, source, { recursive: true });
+    const background = path.join(source, 'background.js');
+    await fs.appendFile(background, '\n// Installed build fixture.\n');
+    const stamp = extensionStamp(source);
+    await fs.writeFile(path.join(source, 'build-stamp.txt'), stamp + '\n');
+    await fs.chmod(path.join(source, 'build-stamp.txt'), 0o444);
+    await fs.chmod(path.join(source, 'manifest.json'), 0o444);
+
+    await stageFirefoxExtension(target, '', source);
+
+    expect(await fs.readFile(path.join(target, 'build-stamp.txt'), 'utf8')).toBe(stamp + '\n');
+    expect(await fs.readFile(path.join(target, 'background.js'))).toEqual(await fs.readFile(background));
+    await expect(stageFirefoxExtension(source, '', source)).rejects.toThrow(/overlap/i);
+    await fs.appendFile(background, '\n// Changed after stamping.\n');
+    await expect(stageFirefoxExtension(target, '', source)).rejects.toThrow(/build stamp/i);
+    expect(await fs.readFile(path.join(target, 'build-stamp.txt'), 'utf8')).toBe(stamp + '\n');
+  });
+
   it('refuses a staging destination outside the release directory', async () => {
     await expect(stageFirefoxExtension(path.join(root, 'firefox-outside-release'))).rejects.toThrow(/release/i);
   });

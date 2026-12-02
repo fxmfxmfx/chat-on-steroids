@@ -104,6 +104,31 @@ describe('incremental native topic transcript', () => {
     expect(h.sent('sendMessage').map(x => x.text)).toEqual(topicAnswerParts(text));
     expect(topics.binding(21)?.transcript?.issues ?? []).toEqual([]);
   });
+  it('retains a recovery issue when a partially delivered final is withdrawn by the recorder', async () => {
+    const h = harness(), topics = h.topics();
+    await topics.activate(); await topics.sync(h.chats);
+    const key = 'assistant:provider:withdrawn';
+    h.events.set('active', [event(1, 'assistant', 'x'.repeat(3900 * 5), { keys: [key] })]);
+    await topics.mirrorTranscript(h.chats[0]!, h.read);
+    h.events.set('active', [event(2, 'skip', '', { origin: 1, keys: [key] })]);
+    await topics.mirrorTranscript(h.chats[0]!, h.read);
+    expect(h.sent('sendMessage')).toHaveLength(4);
+    expect(h.topics().binding(21)?.transcript?.issues).toEqual([
+      expect.objectContaining({ origin: 1, part: 4, reason: 'changed', keys: [key] })
+    ]);
+  });
+  it('does not silently deliver an incomplete retained answer as a complete final', async () => {
+    const h = harness(), topics = h.topics();
+    await topics.activate(); await topics.sync(h.chats, true);
+    h.events.set('active', [event(1, 'assistant', 'Only a preview', { incomplete: true }),
+      event(2, 'assistant', 'Next complete answer')]);
+    h.events.set('idle', [event(1, 'assistant', 'Independent answer')]);
+    await Promise.all([topics.mirrorTranscript(h.chats[0]!, h.read), topics.mirrorTranscript(h.chats[1]!, h.read)]);
+    expect(h.sent('sendMessage').map(x => x.text).sort()).toEqual(['Independent answer', 'Next complete answer']);
+    expect(h.topics().binding(21)?.transcript?.issues).toEqual([
+      expect.objectContaining({ origin: 1, part: 0, reason: 'unavailable' })
+    ]);
+  });
   it('keeps the unfinished suffix when a canonical message revision moves past another event', async () => {
     const h = harness(), topics = h.topics();
     await topics.activate(); await topics.sync(h.chats);

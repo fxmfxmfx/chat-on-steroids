@@ -2931,7 +2931,7 @@ and Brave cannot be told apart, so among them the last one polling wins). Lastin
 is still recorded for every browser.
 
 In this fork, Setup must not send users to upstream's signed Firefox release or Chromium ZIP.
-Firefox (`chatBrowser: 'firefox'`) uses the matching fork revision staged by
+Firefox (`chatBrowser: 'firefox'`), including LibreWolf on Linux, uses the matching fork revision staged by
 `scripts/stage-firefox-extension.mjs` and loaded via `about:debugging`. Setup opens the fork's
 installation instructions (`browser:setupOpen` with `firefox`/`extensions`); the Chromium recovery
 ZIP is exported from the app's actual bundled files. Firefox gets the URL alone, without
@@ -2950,10 +2950,14 @@ CoS browser's Google sign-in handoff offers only Chrome, Edge and Brave.
 Build identity is independent of the manifest version. The canonical extension's existing
 `build-stamp.txt` is generated on package, npm build/dev, or explicit `extension:prepare`.
 The Firefox stager preserves that canonical runtime identity despite its manifest/packaging delta.
+To pair Firefox with an installed build, pass its bundled `resources/extension` directory as the
+second positional argument after the staging destination. The stager checks the installed stamp
+against those files before replacing the output. With no source argument it stages the checkout.
 Only accepted compatible connections contribute to the live `bridge.extensionBuild` verdict.
 Different browser identities retain separate reports, and a mismatch or missing stamp cannot be
 hidden by another matching browser. The UI warns on mismatches and cannot pass the live Setup or
-Update all build check on absent evidence. A disconnected browser's saved install/login proof is
+Update all build check on absent evidence. Setup still allows opening the browser selection
+when the companion version and site access are acceptable. A disconnected browser's saved install/login proof is
 not fresh build evidence. Never force-disconnect a chat merely for a build warning; use the existing
 safe update machinery. A mutable per-user extension directory is not the app's expected build.
 The worker reports its package stamp, not a cryptographic attestation of every open tab: refresh
@@ -3519,7 +3523,8 @@ not permission to add more startup openers.
 ### Browser choice and opening discipline
 
 `browser.ts`, `browser-preferences.ts` and `browser-startup.ts` keep the selected supported
-Chromium browser/profile separate from ChatGPT account state. Use the selected browser's
+browser family separate from ChatGPT account state. Linux discovers and probes LibreWolf
+under the Firefox choice. Use the selected browser's
 process evidence; a disconnected bridge or sleeping MV3 socket does not prove it is closed.
 OS wake launches require positive process absence and coalesce within one absence episode.
 The socket is a heartbeat/wake path; HTTP remains command/evidence authority.

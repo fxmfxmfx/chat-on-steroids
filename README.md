@@ -49,7 +49,7 @@ Some steps only you can do: a sign-in, a USB key, a command it must not run. Cha
 <td width="50%" valign="top">
 
 ### Know what your chats are doing, away from your desk
-Get a message when a chat finishes, needs you or fails, through the free **ntfy** app or a **Telegram bot of your own**. With Telegram you can also ask `/status`, stop or pause a chat, and deny an approval from your phone. Nothing can be allowed remotely.
+Get a message when a chat finishes, needs you or fails, through the free **ntfy** app or a **Telegram bot of your own**. With Telegram you can open `/chats` (or `/status`), choose a chat, send a message, stop its turn, pause or resume automation, and deny an approval from your phone. Nothing can be allowed remotely.
 
 <img src="docs/images/phone-notifications.png" alt="Phone notification settings with ntfy and Telegram" />
 
@@ -77,7 +77,7 @@ Add related folders to a project so ChatGPT knows about them. They never become 
 <td width="50%" valign="top">
 
 ### Link your own Telegram bot in a minute
-Create a bot with @BotFather, paste its token, and send the shown code to it. Notifications then also arrive in Telegram. ntfy keeps working until you turn its switch off in the phone notification settings, and with "Include chat names and answers" on, either one can carry chat names and answers.
+Create a bot with @BotFather, paste its token, and send the shown code to it. Notifications then also arrive in Telegram. ntfy keeps working until you turn its switch off in the phone notification settings, and with "Include chat names and answers" on, either one can carry chat names and answers. In Telegram, tap **Chats** or send `/chats` to open the paged list, then choose a chat and use its buttons. Enable "Let replies send messages to chats" to send instructions; "Include chat names and answers" also shows chat titles and lets you read a preview of the last recorded final answer on demand.
 
 <img src="docs/images/telegram-link.png" alt="Linking Telegram: send the shown /start code to your own bot" />
 

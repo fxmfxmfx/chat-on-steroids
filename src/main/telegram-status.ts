@@ -19,6 +19,8 @@ export interface StatusChat {
   own?: boolean;
   /** The chat holds a turn the app no longer counts as working; `/stop` can still end it. */
   held?: boolean;
+  /** A bound ChatGPT conversation can be controlled from the phone. */
+  available?: boolean;
 }
 
 export type StatusText =
@@ -71,7 +73,7 @@ export function statusChatsFrom(list: readonly SessionSummary[], lookups: Status
     const goal = chat.conversationId ? lookups.goal(chat.conversationId) : null;
     const card = chat.conversationId ? lookups.card(chat.conversationId) : null;
     return { sessionId: chat.id, title: chat.title, working: sessionWorkingAt({ ...chat, activityExpiresAt: lookups.activityExpiresAt(chat) }, now),
-      approval: !!card && !card.answer, own: chat.origin?.kind !== 'worker', held: lookups.held?.(chat) === true,
+      approval: !!card && !card.answer, own: chat.origin?.kind !== 'worker', held: lookups.held?.(chat) === true, available: !!chat.conversationId,
       automation: goal?.enabled ? (goal.mode === 'loop' ? 'Loop' as const : 'Goal' as const) : null };
   });
 }

@@ -81,6 +81,7 @@ function start(telegram: ReturnType<typeof fakeTelegram>, chats: Array<{ session
     mainText: source => source,
     chats: async () => chats.map(chat => ({ title: chat.sessionId, approval: false, working: chat.working ?? false, ...chat })),
     details: () => false,
+    lastAnswer: async () => null,
     deny: async () => 'denied',
     stop,
     setAutomation,

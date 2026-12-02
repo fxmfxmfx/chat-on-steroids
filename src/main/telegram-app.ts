@@ -19,6 +19,7 @@ export interface TelegramAppDeps {
   /** What the person's chats are doing, for `/status` and for what `/stop`, `/pause`, `/resume` can mean. */
   chats(): Promise<Array<StatusChat & { sessionId: string }>>;
   details(): boolean;
+  lastAnswer(sessionId: string): Promise<string | null>;
   deny(sessionId: string, cardId: string): Promise<'denied' | 'already' | 'failed'>;
   /** The app's Stop on the chat's running turn; `nothing` when none runs. */
   stop(sessionId: string): Promise<'done' | 'nothing' | 'failed'>;
@@ -51,7 +52,7 @@ function validLink(raw: unknown): TelegramLink | null {
 export function telegramTargets(action: ChatAction, chats: ReadonlyArray<StatusChat & { sessionId: string }>, pausedHere: ReadonlySet<string>): Array<{ sessionId: string }> {
   // The phone acts only on the person's own chats: never a worker, whose Stop or pause would take
   // work from the chat that started it (CodeRabbit on #1990).
-  const own = chats.filter(chat => chat.own !== false);
+  const own = chats.filter(chat => chat.own !== false && chat.available !== false);
   const pick = (rows: ReadonlyArray<StatusChat & { sessionId: string }>) => rows.map(chat => ({ sessionId: chat.sessionId }));
   // A held turn is running as far as Stop goes: the stop callback ends it too.
   if (action === 'stop') return pick(own.filter(chat => chat.working || chat.held === true));
@@ -115,6 +116,8 @@ export async function startTelegram(deps: TelegramAppDeps): Promise<void> {
     log: deps.log,
     status: async details => telegramStatus(await deps.chats(), details, (source: StatusText, values) => fill(deps.mainText(source), values)),
     details: deps.details,
+    chats: async () => (await deps.chats()).map(chat => ({ ...chat, paused: paused.has(chat.sessionId) && chat.automation === null })),
+    lastAnswer: deps.lastAnswer,
     deny: deps.deny,
     targets: async (action: ChatAction) => telegramTargets(action, await deps.chats(), paused),
     act: async (action: ChatAction, sessionId: string): Promise<'done' | 'nothing' | 'failed' | 'refused'> => {
@@ -123,7 +126,7 @@ export async function startTelegram(deps: TelegramAppDeps): Promise<void> {
       const chat = (await deps.chats()).find(row => row.sessionId === sessionId);
       if (chat && chat.own === false) { deps.log(`telegram: /${action} refused: that chat is a worker`); return 'refused'; }
       // One rule for all three: a chat that is not in the list (a worker that left it) is left alone.
-      if (!chat) return 'nothing';
+      if (!chat || chat.available === false) return 'nothing';
       if (action === 'stop') return deps.stop(sessionId);
       if (action === 'pause') {
         if (chat.automation === null) return 'nothing';
@@ -146,7 +149,7 @@ export async function startTelegram(deps: TelegramAppDeps): Promise<void> {
     },
     steer: async (sessionId, text) => {
       const chat = (await deps.chats()).find(row => row.sessionId === sessionId);
-      if (chat && chat.own === false) { deps.log('telegram: a reply was refused: that chat is a worker'); return 'refused'; }
+      if (chat?.own === false || chat?.available === false) { deps.log('telegram: a reply was refused: that chat is unavailable'); return 'refused'; }
       return deps.steer(sessionId, text);
     },
     text: (source: TelegramText, values) => fill(deps.mainText(source), values),

@@ -591,6 +591,10 @@ void app.whenReady().then(async () => {
     log: logInfo,
     mainText,
     details: () => ({ ...DEFAULT_PHONE_PUSH, ...getConfig().ui.phonePush }).includeDetails,
+    lastAnswer: async id => {
+      const [answer] = await readRecentEvents(id, 1, { kinds: ['assistant_message'], acceptEvent: event => event.kind === 'assistant_message' && event.final && !event.retracted });
+      return answer?.kind === 'assistant_message' ? answer.message.text : null;
+    },
     chats: async () => statusChatsFrom(await listSessions(),
       { goal: goalSwitchFor, card: approvalCardView, activityExpiresAt: sessionActivityExpiresAt,
         held: sessionHoldsTurn }, Date.now()),

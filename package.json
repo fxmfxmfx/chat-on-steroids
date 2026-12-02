@@ -46,7 +46,11 @@
     "dist:dir:linux:x64": "node scripts/package.mjs --platform linux --arch x64 --dir",
     "dist:dir:linux:arm64": "node scripts/package.mjs --platform linux --arch arm64 --dir",
     "dist:dir:linux": "node scripts/package.mjs --platform linux --arch x64,arm64 --dir",
-    "test:kill": "node scripts/kill-stray-vitest.mjs"
+    "test:kill": "node scripts/kill-stray-vitest.mjs",
+    "headless:build": "node scripts/build-headless.mjs",
+    "headless": "node out/headless/main.cjs",
+    "headless:smoke": "node scripts/smoke-headless.mjs",
+    "headless:extension": "node scripts/stage-headless-extension.mjs"
   },
   "dependencies": {
     "@anthropic-ai/mcpb": "^2.1.2",
@@ -87,6 +91,7 @@
     "electron": "45.5.0",
     "electron-builder": "^26.18.0",
     "electron-vite": "^5.0.0",
+    "esbuild": "0.25.12",
     "jsdom": "30.1.1",
     "typescript": "^7.0.2",
     "vite": "^7.3.8",

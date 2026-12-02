@@ -350,6 +350,16 @@ tabs; a cold launch asks Firefox for a new window. The same browser profile keep
 Firefox selection on Linux also recognizes LibreWolf. Worker handouts and redeems require that
 Gecko companion, while planner helpers and Compact & Resume keep their own routing.
 
+The standalone Linux Node daemon is built with `npm run headless:build` and starts through
+`out/headless/main.cjs serve`. It shares Core, the browser bridge and durable broker code,
+but its bundle must not import Electron at runtime. It uses a marked private profile and
+exclusive profile lock, with authenticated encryption backed by Linux Secret Service;
+never point it at the Electron profile. Its Firefox companion is staged with
+`npm run headless:extension` under a separate Gecko identity. The private Permissions window
+can update the daemon's selected worker preferences only with both bridge credentials.
+Native Desktop and the embedded browser are unavailable in Node mode. Restore ownership and
+access policy before either HTTP listener begins, and drain work before releasing the profile lock.
+
 The current first-window model-discovery exception is noted in §21.
 A restored catalog is observed again only on Refresh, after a send whose model could not be
 confirmed, or once per saved Settings choice it does not offer (Goal helper, default worker:

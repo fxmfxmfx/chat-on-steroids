@@ -28,6 +28,19 @@
       <p id="empty" hidden>No folders approved</p>
       <ul id="folders"></ul>
     </section>
+    <form id="nodeSettings" hidden>
+      <header><h2 id="nodeHeading">Node daemon settings</h2><span id="connectionState"></span></header>
+      <label id="maxWorkersLabel" for="maxWorkers">Workers per family (1–8)</label>
+      <input type="number" id="maxWorkers" min="1" max="8" required>
+      <label id="globalMaxWorkersLabel" for="globalMaxWorkers">Global worker cap (0 = no extra cap)</label>
+      <input type="number" id="globalMaxWorkers" min="0" max="64" required>
+      <label><input type="checkbox" id="wakePrimeOnWorkerFinish"> <span id="wakePrimeLabel">Wake prime on worker completion</span></label>
+      <label><input type="checkbox" id="waitForSubAgents"> <span id="waitLabel">Wait for sub-agents</span></label>
+      <label><input type="checkbox" id="recoverAgentTabs"> <span id="recoverLabel">Recover agent tabs</span></label>
+      <label><input type="checkbox" id="archiveWorkerChats"> <span id="archiveLabel">Archive worker chats</span></label>
+      <label><input type="checkbox" id="autoWorktrees"> <span id="worktreesLabel">Automatically create worker worktrees</span></label>
+      <button id="saveSettings" type="submit">Save settings</button>
+    </form>
   </main>
 </body>
 </html>

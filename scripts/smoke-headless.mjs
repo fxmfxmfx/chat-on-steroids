@@ -1,0 +1,128 @@
+// Opt-in Linux smoke test: disposable profile and one temporary Secret Service item.
+// No live ChatGPT account, external tunnel, or normal extension scanning ports are used.
+import assert from 'node:assert/strict';
+import { spawn, execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { once } from 'node:events';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const daemon = path.join(root, 'out/headless/main.cjs');
+const temp = await mkdtemp(path.join(os.tmpdir(), 'cos-node-smoke-'));
+const profile = path.join(temp, 'profile');
+const project = path.join(temp, 'fixture');
+const env = { ...process.env, CLF_BRIDGE_PORTS: '0' };
+const cli = (...args) => execFileSync(process.execPath, [daemon, '--profile', profile, ...args], {
+  cwd: root, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 40_000
+});
+let running = null;
+let sequence = 0;
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function waitFor(fn, timeout = 20_000) {
+  const end = Date.now() + timeout;
+  while (Date.now() < end) {
+    const value = fn();
+    if (value) return value;
+    if (running?.exitCode !== null) throw new Error('Node daemon exited before readiness');
+    await sleep(50);
+  }
+  throw new Error('Node daemon readiness timed out');
+}
+async function start() {
+  let stdout = '';
+  running = spawn(process.execPath, [daemon, '--profile', profile, 'serve', '--show-url'], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  running.stdout.on('data', chunk => { stdout += String(chunk); });
+  // Never print raw output: the explicitly requested URL is a bearer credential.
+  running.stderr.resume();
+  const port = await waitFor(() => /browser bridge 127\.0\.0\.1:(\d+)/.exec(stdout)?.[1]);
+  const url = await waitFor(() => /Private connector URL \(do not share\): (http:\/\/127\.0\.0\.1:[^\s]+)/.exec(stdout)?.[1]);
+  return { bridge: `http://127.0.0.1:${port}`, url };
+}
+async function stop() {
+  if (!running) return;
+  const child = running;
+  running = null;
+  if (child.exitCode !== null) throw new Error('Daemon exited unexpectedly');
+  const done = once(child, 'exit');
+  child.kill('SIGTERM');
+  const timer = setTimeout(() => child.kill('SIGKILL'), 80_000);
+  try { const [code] = await done; assert.equal(code, 0, 'graceful exit'); }
+  finally { clearTimeout(timer); }
+}
+const manifest = JSON.parse(await readFile(path.join(root, 'extension/manifest.json'), 'utf8'));
+const protocol = /BRIDGE_PROTOCOL = (\d+)/.exec(await readFile(path.join(root, 'src/main/version.ts'), 'utf8'))[1];
+async function bridgeCall(base, route, body, token, origin = 'moz-extension://11111111-2222-4333-8444-555555555555') {
+  const headers = { origin, 'content-type': 'application/json', 'x-extension-version': manifest.version, 'x-extension-protocol': protocol,
+    'x-extension-host': 'browser', 'x-extension-engine': 'gecko' };
+  if (token) headers.authorization = `Bearer ${token}`;
+  const res = await fetch(base + route, { method: body === undefined ? 'GET' : 'POST', headers,
+    body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10_000) });
+  return { status: res.status, body: await res.json() };
+}
+async function mcp(url, method, params = {}) {
+  const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: ++sequence, method, params }), signal: AbortSignal.timeout(20_000) });
+  assert.equal(res.status, 200, `MCP ${method}`);
+  const body = await res.text();
+  return JSON.parse(body.trim().startsWith('{') ? body : [...body.matchAll(/^data:\s*(.*)$/gm)].at(-1)[1]);
+}
+try {
+  await mkdir(project);
+  await writeFile(path.join(project, 'hello.txt'), 'node-daemon-fixture\n');
+  cli('init', '--manual', '--folder', project, '--keep-urls');
+  const first = await start();
+  const hello = await bridgeCall(first.bridge, '/hello');
+  assert.equal(hello.status, 200);
+  assert.equal(hello.body.app, 'chat-on-steroids');
+  const pair = await bridgeCall(first.bridge, '/pair', { reuse: true });
+  assert.equal(pair.status, 200);
+  const token = pair.body.token;
+  assert.ok(typeof token === 'string' && token.length === 43);
+  const key = (await readFile(path.join(profile, 'browser-workspace.key'), 'utf8')).trim();
+  assert.equal((await bridgeCall(first.bridge, '/workspace-permissions', { action: 'list', key })).status, 401);
+  assert.equal((await bridgeCall(first.bridge, '/workspace-permissions', { action: 'list', key: 'a'.repeat(43) }, token)).status, 403);
+  assert.equal((await bridgeCall(first.bridge, '/workspace-permissions', { action: 'list', key }, token, 'https://chatgpt.com')).status, 403);
+  const permissions = await bridgeCall(first.bridge, '/workspace-permissions', { action: 'list', key }, token);
+  assert.equal(permissions.status, 200);
+  assert.equal(permissions.body.roots[0].path, await realpath(project));
+  assert.equal(permissions.body.nodeSettings.connectionState, 'connected');
+  const { connectionState, ...settings } = permissions.body.nodeSettings;
+  assert.equal(connectionState, 'connected');
+  const changed = { ...settings, maxWorkers: 5 };
+  assert.equal((await bridgeCall(first.bridge, '/workspace-permissions', { action: 'settings', key, settings: { ...changed, maxWorkers: 999 } }, token)).status, 400);
+  assert.equal((await bridgeCall(first.bridge, '/workspace-permissions', { action: 'settings', key, settings: changed })).status, 401);
+  const saved = await bridgeCall(first.bridge, '/workspace-permissions', { action: 'settings', key, settings: changed }, token);
+  assert.equal(saved.status, 200);
+  assert.equal(saved.body.nodeSettings.maxWorkers, 5);
+  const tools = await mcp(first.url, 'tools/list');
+  assert.ok(tools.result.tools.some(tool => tool.name === 'read'));
+  assert.ok(tools.result.tools.some(tool => tool.name === 'agents'));
+  assert.ok(tools.result.tools.some(tool => tool.name === 'exec_command'));
+  const file = await mcp(first.url, 'tools/call', { name: 'read', arguments: { paths: ['/fixture/hello.txt'] } });
+  assert.ok(!file.result.isError && JSON.stringify(file.result).includes('node-daemon-fixture'), 'actual Core read');
+  const exec = await mcp(first.url, 'tools/call', { name: 'exec_command', arguments: { cmd: 'printf node-daemon-exec', workdir: '/fixture' } });
+  assert.ok(!exec.result.isError && JSON.stringify(exec.result).includes('node-daemon-exec'), 'actual Core command');
+  await stop();
+  const encrypted = await readFile(path.join(profile, 'secrets.bin'));
+  assert.equal(encrypted.subarray(0, 8).toString(), 'COSNODE1');
+  assert.equal(encrypted.includes(Buffer.from(token)), false);
+  const second = await start();
+  // A kept URL and pairing token survive a clean process restart.
+  assert.equal(second.url === first.url, true, 'persistent endpoint retained');
+  const restored = await bridgeCall(second.bridge, '/workspace-permissions', { action: 'list', key }, token);
+  assert.equal(restored.status, 200);
+  assert.equal(restored.body.nodeSettings.maxWorkers, 5);
+  await stop();
+  console.log('PASS: standalone Node startup, real Secret Service, bridge pairing, private folder permissions, MCP catalog/read, persistent restart and graceful shutdown.');
+} finally {
+  if (running) {
+    try { await stop(); } catch { /* test has already failed */ }
+  }
+  // Only the test's unique keyring item, never a user's production key.
+  const id = createHash('sha256').update(await realpath(profile).catch(() => profile)).digest('hex');
+  try { execFileSync('secret-tool', ['clear', 'application', 'chat-on-steroids-node', 'profile', id], { stdio: 'ignore', timeout: 15_000 }); } catch { /* absent or locked */ }
+  await rm(temp, { recursive: true, force: true });
+}

@@ -1,8 +1,8 @@
 <p align="center"><img src="docs/images/readme-hero.svg?v=2" width="960" alt="Turn ChatGPT into Codex-style local coding. Chat On Steroids: Your files. Your terminal. Your ChatGPT plan." /></p>
 
-## Browser-first / headless fork
+## Browser-first / standalone Node fork
 
-This branch preserves the local browser-workspace changes based on upstream `3bd7441` (2.1.57). Use the [clean installation and reproduction guide (EN/RU)](docs/headless.md) to build the fork and pair a fresh Firefox/LibreWolf profile. The download links below refer to **upstream releases**, not this fork.
+This branch preserves the browser-workspace changes based on upstream `3bd7441` (2.1.57) and adds a standalone Linux Node.js daemon. The daemon runs MCP and the browser bridge without an Electron/Chromium process. Use the [clean installation and reproduction guide (EN/RU)](docs/headless.md) to build it and pair a fresh Firefox/LibreWolf profile. The download links below refer to **upstream desktop releases**, not the Node daemon.
 
 <p align="center">
   <a href="https://github.com/totec448-spec/chat-on-steroids/releases/latest/download/Chat-On-Steroids-Setup-x64.exe"><img src="docs/images/download-windows.svg" width="208" height="56" alt="Download for Windows x64" /></a>&nbsp;

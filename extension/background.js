@@ -4782,10 +4782,11 @@ const HANDLERS = {
     const url = chrome.runtime.getURL('workspace-permissions.html');
     if (sender.frameId !== 0 || sender.url !== url || sender.tab?.url !== url || globalThis.__cosBrowserWorker)
       return { ok: false, error: 'wrong_workspace_document' };
-    const { action, name, path } = message;
+    const { action, name, path, settings } = message;
     if (action === 'list') return callWorkspace(action, null);
     if (action === 'approve') return callWorkspace(action, null, { path });
     if (action === 'revoke') return callWorkspace(action, null, { name, path });
+    if (action === 'settings') return callWorkspace(action, null, { settings });
     return { ok: false, error: 'invalid_request' };
   },
   async workspace_submit(message, _sender, source) {

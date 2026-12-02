@@ -6,7 +6,7 @@ import { z } from 'zod';
 import { MAX_TASK_REQUEST_CHARS } from '../shared/task-progress.js';
 import { currentRunId, swarmState } from './agents.js';
 import { approveFolder, revokeFolder } from './approved-folders.js';
-import { getConfig } from './config.js';
+import { getConfig, updateConfig } from './config.js';
 import { draftTaskPlan } from './goal.js';
 import { cancelInput, enqueueInput, inputArgs, listInputs } from './session/input.js';
 import { isChatBlocked } from './session/blocked-chats.js';
@@ -15,6 +15,36 @@ import { runTaskRequest } from './task-request.js';
 
 const keyPattern = /^[A-Za-z0-9_-]{43}$/;
 let key: Buffer | null = null;
+// Registered only by the standalone Node runtime, never by the Electron UI.
+let nodeConnectionState: (() => string) | null = null;
+export function enableNodeWorkspaceSettings(connectionState: () => string): void {
+  nodeConnectionState = connectionState;
+}
+
+const workerSettings = z.strictObject({
+  maxWorkers: z.number().int().min(1).max(8),
+  globalMaxWorkers: z.number().int().min(0).max(64),
+  wakePrimeOnWorkerFinish: z.boolean(),
+  waitForSubAgents: z.boolean(),
+  recoverAgentTabs: z.boolean(),
+  archiveWorkerChats: z.boolean(),
+  autoWorktrees: z.boolean()
+});
+
+function nodeSettingsView() {
+  if (!nodeConnectionState) return {};
+  const agents = getConfig().multiAgent;
+  return { nodeSettings: {
+    connectionState: nodeConnectionState(),
+    maxWorkers: agents.maxWorkers,
+    globalMaxWorkers: agents.globalMaxWorkers ?? 0,
+    wakePrimeOnWorkerFinish: agents.wakePrimeOnWorkerFinish === true,
+    waitForSubAgents: agents.waitForSubAgents === true,
+    recoverAgentTabs: agents.recoverAgentTabs === true,
+    archiveWorkerChats: agents.archiveWorkerChats === true,
+    autoWorktrees: agents.autoWorktrees === true
+  } };
+}
 
 export function browserWorkspaceAvailable(): boolean {
   return process.env.COS_BROWSER_WORKSPACE === '1' && key !== null;
@@ -58,7 +88,8 @@ const folderPath = z.string().min(1).max(4096);
 const permissions = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('list'), key: z.string().regex(keyPattern) }),
   z.strictObject({ action: z.literal('approve'), key: z.string().regex(keyPattern), path: folderPath }),
-  z.strictObject({ action: z.literal('revoke'), key: z.string().regex(keyPattern), path: folderPath, name: z.string().min(1).max(32) })
+  z.strictObject({ action: z.literal('revoke'), key: z.string().regex(keyPattern), path: folderPath, name: z.string().min(1).max(32) }),
+  z.strictObject({ action: z.literal('settings'), key: z.string().regex(keyPattern), settings: workerSettings })
 ]);
 
 export async function browserWorkspacePermissions(raw: unknown): Promise<{ status: number; body: unknown }> {
@@ -73,8 +104,11 @@ export async function browserWorkspacePermissions(raw: unknown): Promise<{ statu
       await approveFolder(folder === '~' || folder.startsWith('~/') ? homedir() + folder.slice(1) : folder);
     } else if (request.action === 'revoke') {
       await revokeFolder(request.name, request.path);
+    } else if (request.action === 'settings') {
+      if (!nodeConnectionState) return { status: 404, body: { error: 'node_settings_unavailable' } };
+      await updateConfig(config => ({ ...config, multiAgent: { ...config.multiAgent, ...request.settings } }));
     }
-    return { status: 200, body: { roots: getConfig().roots.map(({ name, path }) => ({ name, path })) } };
+    return { status: 200, body: { roots: getConfig().roots.map(({ name, path }) => ({ name, path })), ...nodeSettingsView() } };
   } catch (error) {
     return { status: 409, body: { error: error instanceof Error ? error.message : 'workspace_request_failed' } };
   }

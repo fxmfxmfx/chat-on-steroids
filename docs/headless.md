@@ -1,80 +1,107 @@
-# Browser-first / headless fork — clean installation
+# Standalone Node daemon (no Electron)
 
-This snapshot is based on upstream commit `3bd744155fc2254207587144e4b5a9cb2418defa` (2.1.57). It preserves the local browser-first changes, including workspace controls in ChatGPT, message queue and workflow planning, extension-owned folder permissions, separate Firefox/LibreWolf worker windows, worker opening/redeem and account-readiness fixes, and the optional wake-prime-on-completion behavior. The native Electron process still runs in the background; this is not a no-GUI server or a headless browser. The desktop Settings remain accessible from the tray.
+The fork retains the browser-workspace changes from `3bd7441` (2.1.57), but the new Linux entry point is `out/headless/main.cjs`. It runs in ordinary Node.js, not Electron in a hidden window and not Electron's Node mode. The same Core MCP, authenticated loopback browser bridge, queues, planner, durable worker broker and recovery code are reused. The browser remains the normal signed-in Firefox/LibreWolf profile.
 
-## Build on a new Linux PC (x64)
+## Install from a clean checkout
 
-Requirements: Git, Node.js 22+ (the original development machine used 26.12.1), npm, a Linux desktop with a working Secret Service keyring, and Firefox/LibreWolf 140+ (prefer the same Firefox-family browser as the original setup: LibreWolf). Build dependencies and downloads are described in [CONTRIBUTING.md](../CONTRIBUTING.md). Use your own authorized ChatGPT account and MCP setup.
+Requirements: Linux, Node.js 22+ (tested with Node 26.12.1), npm, Git, native build prerequisites for npm packages, `secret-tool` and an unlocked desktop Secret Service (GNOME Keyring or compatible service), Firefox/LibreWolf 140+, and your own authorized ChatGPT account and MCP setup. On Debian/Ubuntu the `secret-tool` command is supplied by `libsecret-tools`; other distributions have their own package names.
 
 ```sh
 git clone --branch headless https://github.com/fxmfxmfx/chat-on-steroids.git
 cd chat-on-steroids
-npm ci
-npm run typecheck
-npm run dist:linux:x64
-npm run extension:firefox:stage -- release/firefox-headless-fork
+ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm ci
+npm run headless:build
+npm run headless:extension
+npm run tunnel
+npm run rg
 ```
 
-The Linux package is built in `release/`. The matching Gecko extension is staged in `release/firefox-headless-fork/`. The staged files come from the same source as the app. For development, open `about:debugging#/runtime/this-firefox`, choose **Load Temporary Add-on**, and select `release/firefox-headless-fork/manifest.json`. Temporary installation must be repeated after restarting Firefox. For persistent distribution, use a properly signed Gecko add-on; staging alone does not sign it. Do not install an upstream add-on over the fork. The upstream staging script includes the upstream add-on update URL: disable automatic updates for this add-on if installed persistently, or build/sign a separate fork identity. Do not disable browser security globally.
+The Electron npm development package may be present while building the shared repository, but its executable is not downloaded by the install above. The Node bundle imports no Electron runtime. On a clean deployment checkout, after building and staging the extension, `npm prune --omit=dev` removes development dependencies (including Electron) entirely. Reinstall development dependencies if you later need to rebuild. The tunnel and ripgrep download scripts use the existing pinned native assets. No AppImage, Xvfb or bundled browser is needed.
 
-## First launch and pairing
+## Initial local setup
 
-1. Make the built AppImage executable (`chmod +x release/Chat-On-Steroids-Linux-x64.AppImage`). On systems without AppImage/FUSE support use the packaged DEB or follow the platform's AppImage documentation.
-2. Launch once with the desktop window visible to finish setup:
+Create a restricted API key and Secure Tunnel for your own account, following [the original Setup guide](setup.md#tunnel-setup). Create a new profile and approve a directory you own:
 
-   ```sh
-   COS_BROWSER_WORKSPACE=1 COS_GUIX_MANAGED=1 ./release/Chat-On-Steroids-Linux-x64.AppImage
-   ```
+```sh
+node out/headless/main.cjs init --tunnel-id tunnel_REPLACE_WITH_YOUR_ID --folder "$HOME/Projects" --keep-urls
+```
 
-   The existing `COS_GUIX_MANAGED=1` flag suppresses upstream desktop update checks, so they do not replace this snapshot. It does not configure the Gecko add-on updater.
-3. In Settings → Setup, pair your own browser and configure your own tunnel/restricted API key/custom Core MCP app using [the setup guide](setup.md). Select **Mozilla Firefox** in ChatGPT browser settings (this fork recognizes LibreWolf on Linux). Sign into ChatGPT in that browser. Approve only the local folders and capabilities you intend to expose.
-4. Quit CoS completely via the tray. Launch the same build in background mode:
+Replace the placeholder with your actual tunnel ID (tunnel_ followed by 32 hexadecimal characters) and the folder with an existing directory. Omit `--keep-urls` if you want a new secret MCP URL every restart. With the option enabled, each URL and local port are kept in encrypted storage; keep the URL private. If you have an authorized manually managed tunnel instead, use `init --manual` rather than `--tunnel-id`.
 
-   ```sh
-   COS_BROWSER_WORKSPACE=1 COS_GUIX_MANAGED=1 ./release/Chat-On-Steroids-Linux-x64.AppImage --background
-   ```
+Supply the restricted API key without putting it in the command line or shell history. In Bash:
 
-   The desktop window stays closed, but the tray, connector and local bridge remain available. On a new machine the connector still needs successful setup; background launch does not create an account or credentials.
-5. Open a normal ChatGPT conversation in the paired browser. Open the companion gear, enable **Workspace**, and open the Workspace controls. When prompted, select the newly generated local `browser-workspace.key` file from the CoS Electron user-data directory (normally under `~/.config/` on Linux). Use the extension's own file chooser, not the ChatGPT composer. If the file is absent, confirm that the process was started with `COS_BROWSER_WORKSPACE=1` and that no older CoS process was already running. The extension also has a private Permissions window for approved folders.
-6. The first message in a new conversation uses the ordinary ChatGPT send; Workspace queueing is available in an existing recorded conversation. Native uploads and explicit app mentions retain the ordinary send path. Check queue, plan and worker controls with a harmless test conversation and a disposable approved folder.
+```bash
+read -rs -p 'Restricted OpenAI API key: ' COS_KEY
+printf '\n'
+printf '%s' "$COS_KEY" | node out/headless/main.cjs key
+unset COS_KEY
+```
 
-## Reproduce the original non-secret settings
+The default Node profile is `${XDG_CONFIG_HOME:-$HOME/.config}/chat-on-steroids-node`. It is independent of the old Electron profile. The private key used to encrypt credentials at rest is held by Secret Service; its encrypted file is not compatible with Electron's `secrets.bin`. The process refuses an unmarked, non-private or already locked profile. To choose another profile, supply `--profile /absolute/path` consistently to all commands. Its parent directory must exist. Never point it at the old Electron profile.
 
-These are the relevant observed preferences, not a copy of the original profile. Set them in Settings; do not overwrite a new machine's config with an old one.
+## Start the daemon and browser
 
-| Setting | Original value |
-| --- | --- |
-| ChatGPT browser | Firefox (LibreWolf supported) |
-| Language / theme | Russian / dark |
-| Planner backend | ChatGPT |
-| Multi-agent enabled | On |
-| Max workers per family | 5 |
-| Global worker cap | 0 (no additional cap) |
-| Wake prime on worker completion | On |
-| Wait for sub-agents | Off |
-| Auto worktrees | Off |
-| Recover agent tabs / archive worker chats | Off |
-| Background chats / minimize to tray | On |
+1. Stop the old Electron CoS instance completely before using the normal browser bridge ports or connecting the same tunnel. Do **not** operate two independent app processes against the same connector or browser profile. During development, keep a separate test profile and set `CLF_BRIDGE_PORTS=0` for an ephemeral test port.
+2. Run `node out/headless/main.cjs serve --show-url` in your own private terminal. The process prints its PID, loopback bridge port, key-file location and Core connection state. When connected, the optional private MCP URL is shown; add the Core custom MCP app in ChatGPT using that URL. Do not copy the URL to a public issue or log. In manual mode use your authorized tunnel's public endpoint rather than the printed loopback address.
+3. Open Firefox/LibreWolf's `about:debugging#/runtime/this-firefox`, choose **Load Temporary Add-on**, and select `release/firefox-node/manifest.json`. Disable/remove an older CoS companion first, so only one recorder controls the browser. The Node fork's Gecko ID is distinct and has no upstream update URL. Temporary add-ons are removed when the browser restarts; a persistently distributed add-on must be appropriately signed. Do not disable browser security globally.
+4. Sign in to your own ChatGPT account. In an existing recorded conversation, open the companion gear, then Workspace or Permissions. Select the local `browser-workspace.key` from the daemon profile when prompted. This key is generated locally and must never be pasted into a chat. The first message in a new chat, native attachments and explicit app mentions still use normal ChatGPT Send.
+5. In Permissions, use the Node daemon settings section to select your worker count, wake-prime and wait/recovery/worktree/archive preferences. Folder grants and revocations are made in that same private extension window. The status shows whether Core is connected. Worker window separation uses Firefox/LibreWolf, just as in the original browser-first fork.
 
-Worker counts are local scheduling preferences, not extra account quota. Keep authentication, folder grants and capability permissions appropriate to the new user's needs; no need to loosen access controls to match another person's machine.
+After first setup, the everyday command is simply:
+
+```sh
+node out/headless/main.cjs serve
+```
+
+This is a foreground process suitable for a terminal, service manager or user session. Stop it with Ctrl+C or SIGTERM, allowing its existing requests, processes and state to drain. To approve a folder from the CLI while stopped, use `node out/headless/main.cjs approve /path/to/folder`. The profile lock prevents configuration edits from a second process. If a hard kill leaves `daemon.lock`, verify the recorded PID no longer belongs to a running daemon before removing that file. Do not remove a live lock.
+
+### Optional systemd user service
+
+After you have paired the browser and registered the connector URL, stop the foreground daemon. Create `~/.config/systemd/user/chat-on-steroids-node.service`:
+
+```ini
+[Unit]
+Description=Chat On Steroids standalone Node daemon
+After=graphical-session.target
+
+[Service]
+Type=simple
+WorkingDirectory=/absolute/path/to/chat-on-steroids
+ExecStart=/absolute/path/to/node /absolute/path/to/chat-on-steroids/out/headless/main.cjs serve
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=90
+UMask=0077
+
+[Install]
+WantedBy=graphical-session.target
+```
+
+Replace the paths with your own (use `command -v node` to find Node). The user session must already have access to the unlocked Secret Service. Run `systemctl --user daemon-reload` and `systemctl --user start chat-on-steroids-node`. Enable at login only if your desktop starts the graphical session target and the keyring is available. Do not put `--show-url` in the unit because journald retains stdout.
+
+## Scope and compatibility
+
+The daemon retains browser-based Workspace, Core files and shell, MCP, queues, planner, worker orchestration, wake-prime, durable state, skills, plugin runtime and optional local control API. The new private extension panel handles folder grants and selected worker settings. Native Desktop input, the embedded CoS browser, tray/window UI, desktop notifications, sounds, pets, Electron settings/updater and OS sleep-prevention integrations are not provided by the Node daemon. It refuses to enable native Linux Desktop or the embedded CoS browser rather than automatically approving native input. Advanced settings not exposed by the private browser panel can be edited in the Node profile's `config.json` while stopped; do not copy credentials or an entire old profile into it.
+
+The initial implementation targets Linux and is not a validated Windows or macOS build. The previous [Electron background mode](background-electron.md) remains available as a fallback. Only one should run with the normal browser/tunnel at a time.
 
 ## Verification
 
 ```sh
 npm run typecheck
-npm run verify:privacy
-npm run verify:notices
-npx vitest run test/agents.test.ts test/bridge.test.ts test/chatgpt-dom-input.test.ts test/content-script.test.ts test/extension.test.ts test/firefox-extension-package.test.ts test/mcp.test.ts test/session-input.test.ts
+npm run headless:build
+npm run headless:smoke
+npx vitest run test/headless.test.ts
 ```
 
-Check that the tray remains active with the desktop window closed, browser Workspace is visible in an existing conversation, permissions list and grant/revoke work for a disposable folder, queue sends do not duplicate, and an authorized worker opens in a separate Firefox/LibreWolf window. Enable Wake prime on worker completion only if desired. A fresh sign-in and end-to-end account test are required on the recipient's machine; successful builds/tests do not prove that the live ChatGPT website or connector access will behave identically for every account. Respect provider usage limits, safety decisions and the [responsible-use notice](../README.md#responsible-use-and-provider-rules).
+The opt-in smoke creates and deletes a unique temporary profile and Secret Service item, uses OS-assigned loopback ports, and tests actual MCP file read/command execution, pairing, private browser permissions/settings, encrypted credential persistence and clean restart/shutdown. It never uses an external tunnel, opens a ChatGPT conversation or reads a production profile. A live ChatGPT account/tunnel and clean browser installation still need testing on the receiving computer.
 
-## Что сделать на другом ПК
+## По-русски: переход на версию без Electron
 
-1. Клонировать ветку `headless` и выполнить команды сборки выше. На Linux x64 сборка создаст AppImage, а отдельная команда — папку расширения Firefox/LibreWolf.
-2. Установить расширение через `about:debugging#/runtime/this-firefox` → Load Temporary Add-on → `manifest.json`. Временное расширение нужно загружать заново после перезапуска браузера; постоянная установка требует подходящей подписанной сборки. Не подменять форк оригинальным автообновлением.
-3. Первый раз запустить AppImage с `COS_BROWSER_WORKSPACE=1 COS_GUIX_MANAGED=1` без `--background`, пройти Setup, выбрать Firefox, подключить собственный аккаунт и MCP, разрешить нужные папки. В разделе Workers включить Wake prime on worker completion и при необходимости выставить пять воркеров на семью.
-4. Полностью закрыть приложение через трей и запустить той же командой с `--background`. Electron останется в фоне; основная работа — в обычной вкладке ChatGPT.
-5. В существующем записанном чате включить Workspace через шестерёнку дополнения. При запросе выбрать локальный файл `browser-workspace.key`, сгенерированный именно на новом ПК. Окно Permissions позволяет управлять доступом к папкам.
+1. Клонируй ветку `headless`, установи зависимости с `ELECTRON_SKIP_BINARY_DOWNLOAD=1`, собери Node-сервер и отдельное расширение командами выше. Установи `secret-tool` и проверь, что хранилище ключей Linux разблокировано.
+2. Создай отдельный профиль командой `node out/headless/main.cjs init --tunnel-id СВОЙ_ID --folder СВОЯ_ПАПКА --keep-urls`. Введи собственный ограниченный API-ключ через stdin, как показано выше. Старый профиль Electron не перезаписывается.
+3. Останови старое приложение через трей и запусти `node out/headless/main.cjs serve --show-url`. Подключи собственный Core MCP к ChatGPT. В обычной работе убери `--show-url`, чтобы не выводить секретный URL.
+4. Установи `release/firefox-node/manifest.json` через `about:debugging` в Firefox/LibreWolf. Отключи старое расширение. При запросе в Workspace/Permissions выбери новый локальный файл `browser-workspace.key`. В Permissions выставь нужное число воркеров (в исходной конфигурации было 5), wake-prime и другие настройки.
+5. Теперь работает только обычный браузер и самостоятельный Node-процесс. AppImage и Electron не требуются. Для автоматического запуска можно использовать пользовательский systemd-сервис выше.
 
-Не копируйте чужие `config.json`, `secrets.bin`, `browser-workspace.key`, cookies, записи сессий, токены MCP или браузерные профили. Каждый пользователь самостоятельно входит в аккаунт и выдаёт локальные разрешения. Исходники и lockfile воспроизводят функциональность, а не чужую авторизацию или историю переписки.
+Токены, cookies, переписка, старый `secrets.bin` и приватные данные не входят в форк. Каждый пользователь сам авторизуется и выдаёт разрешения. Headless не увеличивает доступные лимиты аккаунта и не отменяет правила провайдера.

@@ -591,6 +591,7 @@ function loadWorker(options: {
   >;
   tabsSendMessage?: (tabId: number, message: Record<string, unknown>) => Promise<unknown>;
   windowsGet?: (windowId: number) => Promise<{ focused?: boolean }>;
+  gecko?: boolean;
   /** A Chrome debugger API: the worker then keeps background tabs rendering with the real active-tabs.js. */
   debuggerApi?: Record<string, unknown>;
   /** Chrome's tab-group API with these groups; omitted, the browser has none. */
@@ -660,6 +661,7 @@ function loadWorker(options: {
     action: options.action,
     storage: { local: options.local, session: options.session },
     runtime: {
+      ...(options.gecko ? { getBrowserInfo: async () => ({ name: 'Firefox' }) } : {}),
       id: 'abcdefghijklmnopabcdefghijklmnop',
       getURL: (file: string) => {
         if (file === 'build-stamp.txt') throw new Error('No packaged stamp in this fixture');
@@ -738,6 +740,7 @@ function loadWorker(options: {
     setTimeout: options.clock?.setTimeout ?? setTimeout,
     clearTimeout: options.clock?.clearTimeout ?? clearTimeout,
     URL,
+    URLSearchParams,
     TextEncoder,
     crypto: globalThis.crypto,
     console
@@ -3896,6 +3899,61 @@ describe('worker settings authority', () => {
 describe('extension command delivery', () => {
   const paired = { port: 8765, token: 'paired-token' };
 
+  it('serializes Gecko worker and resume rendering in the owned window until the send receipt', async () => {
+    const window = { id: 7, type: 'normal', state: 'minimized', focused: false };
+    const tabs = [
+      { id: 71, windowId: 7, url: 'https://chatgpt.com/?clf=cmd-a#clf=cmd-a', active: false },
+      { id: 72, windowId: 7, url: 'https://chatgpt.com/?clf=cmd-b#clf=cmd-b', active: true }
+    ];
+    const session = new FakeStorageArea({ chatBackgroundWindow: 7, discardProtectedTabs: Object.fromEntries(tabs.map((tab, i) => [String(tab.id), {
+      commandId: i ? 'cmd-b' : 'cmd-a', at: Date.now(), conversationId: null, url: tab.url
+    }])) });
+    const redeemed: string[] = [];
+    const worker = loadWorker({ gecko: true, local: new FakeStorageArea(paired), session,
+      tabsGet: async id => ({ ...tabs.find(tab => tab.id === id)! }),
+      tabsQuery: async () => tabs.map(tab => ({ ...tab })),
+      windowsGet: async () => ({ ...window }),
+      fetch: async (input, init) => {
+        const path = new URL(input).pathname;
+        if (path === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (path === '/commands/redeem') {
+          const { id } = JSON.parse(String(init?.body));
+          redeemed.push(id);
+          return response(200, { command: { id, type: id === 'cmd-a' ? 'worker' : 'resume', text: 'brief' } });
+        }
+        if (path === '/commands/ack') return response(200, { ok: true, committed: true });
+        return response(404, {});
+      }
+    });
+    worker.tabsUpdate.mockImplementation(async (id, properties) => {
+      if (properties.active) for (const tab of tabs) tab.active = tab.id === id;
+      return { id, ...properties };
+    });
+    worker.windowsUpdate.mockImplementation(async (_id, properties) => Object.assign(window, properties));
+    const redeem = (id: string, tab: number) => worker.send({ type: 'redeem', id, client: `page-${tab}` }, tab);
+    expect(await redeem('cmd-a', 71)).toMatchObject({ ok: true, command: { id: 'cmd-a' } });
+    expect(window.state).toBe('normal');
+    expect(tabs[0]!.active).toBe(true);
+    expect(await redeem('cmd-b', 72)).toMatchObject({ ok: false, retryable: true });
+    // Queued workers must not spend their app-side claim/send-check/prompt
+    // preparation budget while another native opening owns the render surface.
+    expect(redeemed).toEqual(['cmd-a']);
+    expect(tabs[0]!.active).toBe(true);
+    const conversationId = '22222222-3333-4444-5555-666666666666';
+    tabs[0]!.url = `https://chatgpt.com/c/${conversationId}`;
+    await worker.send({ type: 'ack', id: 'cmd-a', client: 'page-71', status: 'sent', conversationId }, 71);
+    expect(worker.tabsSendMessage).toHaveBeenCalledWith(72, { type: 'clf-command-render-ready', id: 'cmd-b' }, { documentId: 'document-72-0' });
+    expect(window.state).toBe('minimized');
+    expect(session.data.geckoOpeningWindow).toBeUndefined();
+    expect(await redeem('cmd-b', 72)).toMatchObject({ ok: true, command: { id: 'cmd-b' } });
+    expect(redeemed).toEqual(['cmd-a', 'cmd-b']);
+    expect(window.state).toBe('normal');
+    expect(tabs[1]!.active).toBe(true);
+    await worker.send({ type: 'ack', id: 'cmd-b', client: 'page-72', status: 'failed' }, 72);
+    expect(window.state).toBe('minimized');
+    expect(session.data.geckoOpeningWindow).toBeUndefined();
+  });
+
   it('redeems only the command id the page was opened for', async () => {
     const local = new FakeStorageArea(paired);
     const session = new FakeStorageArea();
@@ -4024,7 +4082,7 @@ describe('extension command delivery', () => {
       const worker = loadWorker({ local: new FakeStorageArea(paired), session: new FakeStorageArea(), fetch,
         tabsQuery: async () => [tab],
         tabsGet: async () => scenario === 'navigated' ? { id: 41, url: 'https://example.com/' } : tab });
-      if (scenario === 'healthy') worker.tabsSendMessage.mockResolvedValue({ ok: true, recorderVersion: 22 });
+      if (scenario === 'healthy') worker.tabsSendMessage.mockResolvedValue({ ok: true, recorderVersion: 23 });
       // Startup restoration is a separate path; exercise the later maintenance pass.
       await worker.installed('update');
       worker.scriptingExecuteScript.mockClear();
@@ -4077,7 +4135,7 @@ describe('extension command delivery', () => {
     const session = new FakeStorageArea();
     const worker = loadWorker({ local, session });
     worker.tabsQuery.mockResolvedValueOnce([{ id: 41 }]);
-    worker.tabsSendMessage.mockResolvedValueOnce({ ok: true, recorderVersion: 22 });
+    worker.tabsSendMessage.mockResolvedValueOnce({ ok: true, recorderVersion: 23 });
 
     await worker.installed('update');
 
@@ -4262,7 +4320,7 @@ describe('extension revival delivery', () => {
 
   const liveRecorder = async (_tabId: number, message: Record<string, unknown>) =>
     message.type === 'clf-recorder-ping'
-      ? { ok: true, recorderVersion: 22 }
+      ? { ok: true, recorderVersion: 23 }
       : { ok: true, claimed: true };
 
   it('scans before opening and routes to the oldest exact worker tab', async () => {

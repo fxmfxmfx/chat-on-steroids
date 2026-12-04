@@ -252,17 +252,16 @@ it('lists a queued message as open but not as being sent until a browser claims 
 
 // CodeRabbit on #1901: the extension's update decision and its delivery ran side by side, so a claim
 // could start while the folder was being replaced. The app, which holds every claim, closes that gap.
-it('says when the extension updates past answering pages after its long wait (2026-10-31)', async () => {
+it('refuses an older extension forcing an update past answering pages after its long wait', async () => {
   const prepare = vi.fn(() => ({ build: 'bbbbbbbbbbbb', ready: true }));
   extensionPath.prepare = prepare;
   const logged = vi.spyOn(logger, 'logInfo');
   // An hour back, so the 20 s pause a ready update starts has ended for the tests after this one.
   const back = Date.now() - 60 * 60_000; const clock = vi.spyOn(Date, 'now').mockImplementation(() => back);
   try {
-    expect((await post('/extension/update', { pastBusyChatsMs: 31 * 60_000 })).body).toMatchObject({ ready: true, build: 'bbbbbbbbbbbb' });
-    expect(logged.mock.calls.map(([line]) => String(line)).filter(line => line.includes('updates although a ChatGPT tab is still answering'))).toEqual([
-      'bridge: the extension updates although a ChatGPT tab is still answering: it waited 31 minutes for every page to be idle, and no tool call runs and nothing is being sent now'
-    ]);
+    expect((await post('/extension/update', { pastBusyChatsMs: 31 * 60_000 })).body).toEqual({ ready: false, hold: 'chat-busy' });
+    expect(prepare).not.toHaveBeenCalled();
+    expect(logged.mock.calls.some(([line]) => String(line).includes('updates although a ChatGPT tab is still answering'))).toBe(false);
     // An ordinary update says nothing of the kind; a malformed value is ignored.
     logged.mockClear();
     await post('/extension/update', {});
@@ -4586,7 +4585,8 @@ it('drives pairing, native mobile buttons, file staging, browser receipts and re
   const { submitMobile, mobileInputId } = await import('../src/main/telegram-mobile.js');
   const { listProjects, projectWorkspace } = await import('../src/main/projects.js');
   const { stageInputAttachment, readInputAttachmentChunk } = await import('../src/main/session/input-attachments.js');
-  const { readCompletedFinal, readSessionPlan } = await import('../src/main/session/store.js');
+  const { readCompletedFinal, readSessionPlan, readEvents, readOverflowText } = await import('../src/main/session/store.js');
+  const { projectTopicEvent } = await import('../src/main/telegram-transcript.js');
   const { clearSecret } = await import('../src/main/secrets.js');
   const folder = path.join(directory, 'mobile-ui-' + randomUUID());
   await fs.mkdir(folder);
@@ -4635,6 +4635,15 @@ it('drives pairing, native mobile buttons, file staging, browser receipts and re
       sessionId: s.id, title: s.title, working: !!s.activeTurnId, approval: false, automation: null,
       completedEnd: s.lastTurnOutcome === 'completed' ? s.lastTurnEndAt ?? undefined : undefined
     }] : []),
+    transcript: async (id, from, since = 0) => {
+      const events = await readEvents(id, { from, limit: 128, kinds: ['user_message', 'assistant_message'] });
+      return Promise.all(events.map(async event => {
+        const row = projectTopicEvent(event);
+        if (row.time >= since && row.kind === 'assistant' && event.kind === 'assistant_message' && event.message.assetId)
+          row.text = await readOverflowText(id, event.message.assetId) ?? row.text;
+        return row;
+      }));
+    },
     lastAnswer: async id => { const s = await getSession(id); return s?.conversationId ? (await readCompletedFinal(id, s.conversationId))?.text ?? null : null; },
     completedAnswer: async (id, end) => { const s = await getSession(id); if (!s?.conversationId || s.lastTurnEndAt !== end) return null;
       const a = await readCompletedFinal(id, s.conversationId); return a ? { id: a.messageId, text: a.text } : null; },
@@ -4646,7 +4655,7 @@ it('drives pairing, native mobile buttons, file staging, browser receipts and re
         stage: (name, data) => stageInputAttachment({ name, bytes: data }, { has: input.outboxRetainsAttachment }),
         followUpQueues: () => true, send: input.enqueueInput }, msg, current, download),
       progress: async id => ({ queued: (await input.listInputs()).filter(r => r.sessionId === id && r.state === 'queued').length }),
-      plan: async id => (await readSessionPlan(id))?.plan ?? [], partial: async () => null, images: async () => [], image: async () => null
+      plan: async id => (await readSessionPlan(id))?.plan ?? [], images: async () => [], image: async () => null
     }
   });
   const settle = () => vi.waitFor(() => { expect(pending).toHaveLength(0); expect(release).not.toBeNull(); }, { timeout: 10_000, interval: 20 });

@@ -1515,6 +1515,14 @@ async function ackCommand(id, status, error, conversationId, agent, client, sour
   // handler rejects and the page is told truthfully that this worker did not take custody.
   await persistLive();
   scheduleRetry();
+  const lease = ownsDocument(source) ? await geckoOpeningLease().catch(() => null) : null;
+  if (lease?.id === id && lease.tab === source.tab) {
+    await renderingLeases(async () => {
+      await noteGeckoOpeningReceipt(id, source.tab, conversationId);
+      await reconcileGeckoOpening([], { expectedId: id, expectedTab: source.tab });
+      void maintain(true).catch(() => undefined);
+    });
+  }
   return drainCommandAcks(id);
 }
 
@@ -1553,7 +1561,7 @@ async function ackDesktopInput(id, owner, conversationId, messageId) {
     commandAckOutbox.push({ kind: 'input', id, owner, conversationId, messageId, queuedAt: Date.now() });
   }
   await persistLive();
-  await noteGeckoOpeningReceipt(id, owner, conversationId);
+  await noteGeckoOpeningReceipt(id, Number(owner.split(':')[0]), conversationId);
   scheduleRetry();
   const result = await drainCommandAcks(id);
   wakeGeckoOpening(id);
@@ -2028,6 +2036,18 @@ async function storedBackgroundWindow() {
 // Session storage keeps restoration custody across event-page suspension;
 // inputOpenings and the app's active IDs remain the delivery authority.
 const GECKO_OPENING_KEY = 'geckoOpeningWindow';
+const geckoCommandWaiters = new Map();
+function wakeGeckoCommandWaiter() {
+  if (!geckoCommandWaiters.size || !token || disconnected) return;
+  // Advisory only: this message carries no prompt or permission. The exact
+  // document must retry redeem and re-acquire the lease in the normal path.
+  for (const [id, source] of geckoCommandWaiters) {
+    geckoCommandWaiters.delete(id);
+    if (!ownsDocument(source)) continue;
+    void tabReply(source.tab, { type: 'clf-command-render-ready', id }, { documentId: source.documentId });
+    break;
+  }
+}
 function geckoOpeningSupported() {
   return typeof chrome.runtime?.getBrowserInfo === 'function' &&
     typeof chrome.windows?.get === 'function' && typeof chrome.tabs?.update === 'function';
@@ -2038,7 +2058,7 @@ async function geckoOpeningLease() {
   return lease && typeof lease.id === 'string' && Number.isInteger(lease.tab) &&
     Number.isInteger(lease.windowId) ? lease : null;
 }
-async function acquireGeckoOpening(id, tab, current) {
+async function acquireGeckoOpening(id, tab, current, kind = 'input') {
   if (!geckoOpeningSupported() || groupsAvailable()) return null;
   return inBackgroundWindow(async () => {
     const prior = await geckoOpeningLease();
@@ -2053,7 +2073,7 @@ async function acquireGeckoOpening(id, tab, current) {
     const latest = await chrome.tabs.get(tab.id);
     if (latest.windowId !== window.id || latest.pinned || latest.incognito ||
         !isChatGptUrl(latest.pendingUrl || latest.url || '') || !current(latest)) return null;
-    const lease = { id, tab: tab.id, windowId: window.id, url: latest.pendingUrl || latest.url,
+    const lease = { id, kind, acquiredAt: Date.now(), tab: tab.id, windowId: window.id, url: latest.pendingUrl || latest.url,
       restoreMinimized: prior?.restoreMinimized ?? window.state === 'minimized',
       wasFocused: prior?.wasFocused ?? window.focused === true, prepared: false };
     // Reserve cleanup before either native browser mutation.
@@ -2080,19 +2100,26 @@ async function acquireGeckoOpening(id, tab, current) {
     return lease;
   }).catch(() => null);
 }
-async function reconcileGeckoOpening(activeIds) {
+async function reconcileGeckoOpening(activeIds, { expectedId, expectedTab, statusStartedAt, commandIds } = {}) {
   if (!geckoOpeningSupported() || !Array.isArray(activeIds)) return null;
   return inBackgroundWindow(async () => {
     const lease = await geckoOpeningLease();
     if (!lease) return null;
+    if (expectedId !== undefined && (lease.id !== expectedId || lease.tab !== expectedTab)) return lease;
     const window = await storedBackgroundWindow();
     const tab = await chrome.tabs.get(lease.tab).catch(() => null);
-    if (activeIds.includes(lease.id) && window?.id === lease.windowId && tab?.windowId === window.id && !tab.pinned) return lease;
+    // A reply to an earlier status request cannot revoke an opening acquired
+    // while it was in flight. Older apps without commandIds cannot prove expiry.
+    const live = activeIds.includes(lease.id) || (Array.isArray(commandIds) && commandIds.includes(lease.id)) ||
+      (statusStartedAt !== undefined && (lease.acquiredAt >= statusStartedAt ||
+        (lease.kind === 'command' && !Array.isArray(commandIds))));
+    if (live && window?.id === lease.windowId && tab?.windowId === window.id && !tab.pinned) return lease;
     const url = tab?.pendingUrl || tab?.url || '';
     const sameOpening = (() => {
       try {
         const parsed = new URL(url);
-        const query = parsed.searchParams.get('cos-input'), fragment = new URLSearchParams(parsed.hash.slice(1)).get('cos-input');
+        const marker = new URL(lease.url).searchParams.has('clf') ? 'clf' : 'cos-input';
+        const query = parsed.searchParams.get(marker), fragment = new URLSearchParams(parsed.hash.slice(1)).get(marker);
         return isChatGptUrl(url) && (url === lease.url ||
           ((query || fragment) === lease.id && (!query || !fragment || query === fragment)) ||
           (lease.conversationId && conversationFromUrl(url) === lease.conversationId));
@@ -2107,18 +2134,61 @@ async function reconcileGeckoOpening(activeIds) {
       catch { return lease; } // Retain restoration custody for the next status.
     }
     await chrome.storage.session.remove(GECKO_OPENING_KEY);
+    wakeGeckoCommandWaiter();
     return null;
   }).catch(() => null);
 }
-async function noteGeckoOpeningReceipt(id, owner, conversationId) {
+async function noteGeckoOpeningReceipt(id, tabId, conversationId) {
   if (!geckoOpeningSupported()) return;
   await inBackgroundWindow(async () => {
     const lease = await geckoOpeningLease();
-    if (lease?.id !== id || !owner.startsWith(`${lease.tab}:`) || !cleanConversationId(conversationId)) return;
+    if (lease?.id !== id || lease.tab !== tabId || !cleanConversationId(conversationId)) return;
     const tab = await chrome.tabs.get(lease.tab);
     if (tab.windowId !== lease.windowId || conversationFromUrl(tab.url) !== conversationId) return;
     await chrome.storage.session.set({ [GECKO_OPENING_KEY]: { ...lease, conversationId } });
   }).catch(() => undefined);
+}
+// Only an app-created command's exact marked document may borrow the same
+// rendering surface as a new desktop chat. A competing command retries its
+// existing redeem, never creates another tab or receives permission to send.
+const commandPlacements = new Map();
+async function prepareGeckoCommand(id, source) {
+  if (!geckoOpeningSupported() || groupsAvailable() || !ownsDocument(source)) return true;
+  // The new document can register before tabs.create/windows.create returns.
+  // Do not hand its command out before the actual creation has recorded custody.
+  if (commandPlacements.has(id)) return false;
+  const key = String(source.tab), custody = discardProtectedTabs[key];
+  if (!custody || custody.commandId !== id || custody.conversationId) return true;
+  const current = tab => {
+    if (!token || disconnected || !ownsDocument(source) || discardProtectedTabs[key] !== custody) return false;
+    try {
+      const url = new URL(tab.pendingUrl || tab.url || '');
+      const original = new URL(custody.url);
+      const query = url.searchParams.get('clf'), fragment = new URLSearchParams(url.hash.slice(1)).get('clf');
+      const marked = (query || fragment) === id && (!query || !fragment || query === fragment);
+      // ChatGPT can strip the opening marker before the recorder redeems it.
+      // Only the already bound document in the command's own tab may use that route.
+      const cleaned = !tab.pendingUrl && !query && !url.hash && custody.documentId === source.documentId &&
+        [...url.searchParams].every(([name, value]) => name !== 'clf' && original.searchParams.get(name) === value);
+      return url.origin === 'https://chatgpt.com' && url.pathname === original.pathname &&
+        !conversationFromUrl(url.href) && (marked || cleaned);
+    } catch { return false; }
+  };
+  const tab = await chrome.tabs.get(source.tab).catch(() => null);
+  if (!tab || !current(tab)) return false;
+  // A real reload of the exact marked opening may register before its original
+  // creation receipt. Rebind rendering custody, not the bridge's Send authority.
+  if (custody.documentId !== source.documentId) {
+    custody.documentId = source.documentId;
+    await persistLive();
+  }
+  const lease = await acquireGeckoOpening(id, tab, current, 'command') || await geckoOpeningLease();
+  if (lease?.windowId === tab.windowId) return lease.id === id && lease.tab === tab.id && lease.prepared === true;
+  // A transient blank sibling, failed native activation or incomplete window
+  // read is not permission to bootstrap a hidden app-owned page. Wait for the
+  // next retry instead. A personal/focused window remains under user control.
+  const window = await storedBackgroundWindow();
+  return window?.id !== tab.windowId || (window.state === 'normal' && window.focused === true);
 }
 function wakeGeckoOpening(id) {
   if (geckoOpeningSupported()) void geckoOpeningLease().then(lease => {
@@ -2350,11 +2420,11 @@ async function createChatTab(url, background = false, active = !background, rend
  * cannot see it; a background-window chat under memory pressure could otherwise be discarded
  * before its first Send. The maintenance pass owns release once the conversation exists.
  */
-async function protectCreatedTab(tab, commandId = null) {
+async function protectCreatedTab(tab, commandId = null, openingUrl = null) {
   if (!Number.isInteger(tab?.id)) return;
   // Keep the opening identity even if Chrome temporarily refuses the policy update.
   if (commandId) {
-    discardProtectedTabs[String(tab.id)] = { commandId, at: Date.now(), conversationId: null, url: tab.pendingUrl || tab.url,
+    discardProtectedTabs[String(tab.id)] = { commandId, at: Date.now(), conversationId: null, url: openingUrl || tab.pendingUrl || tab.url,
       ...(tabDocuments[String(tab.id)] ? { documentId: tabDocuments[String(tab.id)] } : {}) };
     await persistLive();
   }
@@ -2505,13 +2575,14 @@ function reportUnavailableOpening(id, tab, stage) {
   });
 }
 
-async function deliverDesktopInputs(inputs, background, reusableConversations = [], activeIds, refreshRendering = async () => {}) {
+async function deliverDesktopInputs(inputs, background, reusableConversations = [], activeIds, refreshRendering = async () => {}, commandIds, statusStartedAt) {
   if (!Array.isArray(inputs)) return;
   // A reload into a new build is under way: no tab is elected or message started now; the app offers
   // them again to the reloaded extension (and refuses claims meanwhile).
   if (extensionReloadPending) return;
   const geckoMode = background && geckoOpeningSupported() && !groupsAvailable() && Array.isArray(activeIds);
-  let geckoLease = await reconcileGeckoOpening(geckoMode ? activeIds : Array.isArray(activeIds) ? [] : undefined);
+  let geckoLease = await reconcileGeckoOpening(geckoMode ? activeIds : Array.isArray(activeIds) ? [] : undefined,
+    geckoMode ? { commandIds, statusStartedAt } : {});
   // Only the app's complete outbox projection retires spent opening authority.
   if (Array.isArray(activeIds)) {
     const active = new Set(activeIds);
@@ -2559,7 +2630,8 @@ async function deliverDesktopInputs(inputs, background, reusableConversations = 
       if (!geckoFresh) return;
       const election = elections[input.id];
       geckoLease = await acquireGeckoOpening(input.id, tab, latest =>
-        token && !disconnected && elections[input.id] === election && election?.tab === latest.id && current(latest)) || geckoLease;
+        token && !disconnected && elections[input.id] === election && election?.tab === latest.id && current(latest)) || await geckoOpeningLease();
+      return !geckoLease || (geckoLease.id === input.id && geckoLease.tab === tab.id && geckoLease.prepared);
     };
     const marker = `cos-input=${encodeURIComponent(input.id)}`;
     const candidates = tabs.filter(tab => matchesInput(input, tab) && (!input.existingOnly ||
@@ -2707,7 +2779,7 @@ async function deliverDesktopInputs(inputs, background, reusableConversations = 
           const borrowed = conversationForTab(candidate);
           if (borrowed) tabReuses[String(candidate.id)] = { documentId: source.documentId, conversationId: borrowed, at: Date.now() };
           await elect(input.id, { ...source, url: current.url, stage: 'preparing' });
-          await renderOpening(candidate, latest => ownsDocument(source) && !latest.pendingUrl && latest.url === current.url);
+          if (await renderOpening(candidate, latest => ownsDocument(source) && !latest.pendingUrl && latest.url === current.url) === false) break;
           const leased = await chrome.tabs.get(candidate.id).catch(() => null);
           if (!ownsDocument(source) || !leased || leased.pinned || leased.pendingUrl || leased.url !== current.url || !token || disconnected) break;
           const owner = (await chrome.storage.session.get('modelCatalogOwner')).modelCatalogOwner;
@@ -2758,7 +2830,7 @@ async function deliverDesktopInputs(inputs, background, reusableConversations = 
       tabs.push(tab);
       continue;
     }
-    await renderOpening(tab);
+    if (await renderOpening(tab) === false) continue;
     offerDesktopInput(tab.id, { type: 'clf-desktop-input', id: input.id, conversationId: target,
       ...(!target && typeof input.project === 'string' && /^g-p-[0-9a-f]{32}$/.test(input.project) ? { project: input.project } : {}),
       ...(input.recovery ? { recovery: input.recovery } : {}),
@@ -3813,24 +3885,6 @@ function updatedByBrowser() {
   return typeof chrome.runtime.getBrowserInfo === 'function';
 }
 
-/** How long an offered update waits only for answering ChatGPT pages before it goes ahead anyway. */
-const CHAT_BUSY_UPDATE_AFTER_MS = 30 * 60_000;
-/** Since when this update attempt has waited for answering pages, kept across worker restarts. */
-let chatBusySince = null;
-async function chatBusyWait(attempt) {
-  const key = 'extensionUpdateBusySince';
-  if (!chatBusySince) {
-    const stored = await chrome.storage.session?.get?.(key).catch(() => null);
-    const saved = stored?.[key];
-    if (saved && saved.attempt === attempt && Number.isFinite(saved.at)) chatBusySince = saved;
-  }
-  if (!chatBusySince || chatBusySince.attempt !== attempt) {
-    chatBusySince = { attempt, at: Date.now() };
-    await chrome.storage.session?.set?.({ [key]: chatBusySince }).catch(() => undefined);
-  }
-  return Math.max(0, Date.now() - chatBusySince.at);
-}
-
 async function reloadForExtensionUpdate(offer, liveOpenings, liveCommands, liveSending = null) {
   if (extensionReloadPending) return;
   if (updatedByBrowser()) { extensionUpdateHold = offer ? 'browser-updates-itself' : null; return; }
@@ -3850,31 +3904,24 @@ async function reloadForExtensionUpdate(offer, liveOpenings, liveCommands, liveS
   if (liveCommands.size) { extensionUpdateHold = 'commands'; return; }
   const attempt = `${workerStampValue}>${offer.build}`;
   if ((await chrome.storage.local.get('extensionReloadAttempt')).extensionReloadAttempt === attempt) { extensionUpdateHold = 'already-tried'; return; }
-  let busyFor = 0;
-  for (const tab of await chrome.tabs.query({ url: CHATGPT_TAB_URLS })) {
-    if (!Number.isInteger(tab.id) || tab.discarded === true) continue;
-    const ping = await tabReply(tab.id, { type: 'clf-recorder-ping' }).catch(() => null);
-    // A page that cannot answer has nothing running here. One that answers without `busy` runs an
-    // older recorder that cannot say, so it is treated as busy.
-    if (ping && ping.busy !== false) {
-      // Long Goal and Loop chats answer almost without a pause, so an update that waits for every
-      // page to be idle could wait for days (2026-10-31, the maintainer's Mac). After waiting this
-      // long only for answering pages, it goes ahead at a moment when no tool call runs and nothing
-      // is being sent: the reload re-injects the pages, and the app recovers an answer in progress.
-      busyFor = await chatBusyWait(attempt);
-      if (busyFor < CHAT_BUSY_UPDATE_AFTER_MS) { extensionUpdateHold = 'chat-busy'; return; }
-      break;
-    }
+  // No timeout can turn an answering or unreachable page into proof of idleness.
+  // Query in bounded batches so a large retained tab pool does not serialize IPC latency.
+  const tabs = (await chrome.tabs.query({ url: CHATGPT_TAB_URLS })).filter(tab => Number.isInteger(tab.id) && tab.discarded !== true);
+  for (let offset = 0; offset < tabs.length; offset += 8) {
+    const pings = await Promise.all(tabs.slice(offset, offset + 8).map(tab => tabReply(tab.id, { type: 'clf-recorder-ping' }).catch(() => null)));
+    if (pings.some(ping => ping?.ok !== true || ping.busy !== false)) { extensionUpdateHold = 'chat-busy'; return; }
   }
+  // Another maintenance reply may have reached the same decision while we read the pages.
+  if (extensionReloadPending) return;
   extensionReloadPending = true;
   let reloading = false;
   try {
-    const prepared = await call('/extension/update', { method: 'POST',
-      body: JSON.stringify(busyFor ? { pastBusyChatsMs: busyFor } : {}) });
+    const prepared = await call('/extension/update', { method: 'POST', body: '{}' });
     // The app saw a message go out since the last status: that holds the update, as one listed would.
     if (prepared.ok && prepared.data?.hold === 'sending') { extensionUpdateHold = 'sending'; return; }
     // A tool call started after the last status: the app holds the update at the last moment too.
     if (prepared.ok && prepared.data?.hold === 'app-busy') { extensionUpdateHold = 'app-busy'; return; }
+    if (prepared.ok && ['commands', 'chat-busy'].includes(prepared.data?.hold)) { extensionUpdateHold = prepared.data.hold; return; }
     if (!prepared.ok || prepared.data?.ready !== true || prepared.data.build !== offer.build) { extensionUpdateHold = 'folder-not-ready'; return; }
     extensionUpdateHold = null;
     await chrome.storage.local.set({ extensionReloadAttempt: attempt });
@@ -3960,6 +4007,8 @@ async function maintainOnce() {
   const chatgptAccess = typeof chrome.permissions?.contains === 'function'
     ? await chrome.permissions.contains({ origins: ['https://chatgpt.com/*'] }).catch(() => undefined) : undefined;
   if (intent !== connectionEpoch || !token || disconnected) return;
+  const statusStartedAt = Date.now();
+  const commandCustodyAtStatus = new Map(Object.entries(discardProtectedTabs));
   const reply = await call('/status', { method: 'POST', body: JSON.stringify({ openConversations, stalledConversations, canReveal: true, canExportImages: true, supportsCompletionWake: true,
     chatGptSignedIn: chatGptSignedInState, ...(typeof chatgptAccess === 'boolean' ? { chatgptAccess } : {}),
     ...(extensionUpdateHold ? { updateHold: extensionUpdateHold } : {}) }) });
@@ -4080,7 +4129,7 @@ async function maintainOnce() {
   const inputs = Array.isArray(reply.data.inputs)
     ? reply.data.inputs.filter(input => !repairConversations.has(cleanConversationId(input?.conversationId)))
     : reply.data.inputs;
-  await deliverDesktopInputs(inputs, reply.data.background === true, reply.data.reusableConversations, reply.data.inputOpeningIds, refreshRendering);
+  await deliverDesktopInputs(inputs, reply.data.background === true, reply.data.reusableConversations, reply.data.inputOpeningIds, refreshRendering, reply.data.commandIds, statusStartedAt);
   if (!backgroundReady) await reconcileBackgroundWindow(reply.data);
   const monitoring = reply.data.recoveryMonitoring === true;
   if (monitoring !== recoveryMonitoring) {
@@ -4122,7 +4171,7 @@ async function maintainOnce() {
       const ours = Boolean(custody);
       const conversation = conversationForTab(tab);
       const carrying = custody && custody !== true && Array.isArray(reply.data.commandIds) &&
-        reply.data.commandIds.includes(custody.commandId) && Date.now() >= custody.at &&
+        (reply.data.commandIds.includes(custody.commandId) || commandCustodyAtStatus.get(key) !== custody) && Date.now() >= custody.at &&
         Date.now() - custody.at < COMMAND_TAB_PROTECTION_MS &&
         (!custody.conversationId || custody.conversationId === conversation) &&
         (!tab.pendingUrl || tab.pendingUrl === tab.url ||
@@ -5721,13 +5770,33 @@ const HANDLERS = {
     return { ok: result.ok === true, ...(Number.isFinite(expiresAt) && expiresAt > 0 ? { expiresAt } : {}) };
   },
   /** The marked page asking for the one command it was opened for. */
-  async redeem(message) {
-    return redeemCommand(
-      String(message.id || ''),
+  async redeem(message, _sender, source) {
+    const id = String(message.id || '');
+    if (extensionReloadPending) return { ok: false, error: 'extension_reloading', retryable: true };
+    // Reserve the native surface BEFORE spending the app's redeem deadline,
+    // durable command claim, send check or prompt construction. Queued pages
+    // do not repeatedly claim their own work while another page is rendering.
+    if (!message.conversationId && !await prepareGeckoCommand(id, source)) {
+      if (commandMarkerId(id) && ownsDocument(source)) {
+        geckoCommandWaiters.set(id, source);
+        if (geckoCommandWaiters.size > 128) geckoCommandWaiters.delete(geckoCommandWaiters.keys().next().value);
+      }
+      return { ok: false, error: 'rendering_busy', retryable: true };
+    }
+    geckoCommandWaiters.delete(id);
+    const result = await redeemCommand(
+      id,
       String(message.client || ''),
       typeof message.conversationId === 'string' ? message.conversationId : null,
       message.projectEntry === true
     );
+    // No instruction escaped to this page on a failed/held redeem. Return the
+    // borrowed surface; a retry must reacquire it, not starve other openings.
+    if (!result.ok || !result.command || !ownsDocument(source)) {
+      if (geckoOpeningSupported()) await renderingLeases(() => reconcileGeckoOpening([], { expectedId: id, expectedTab: source.tab }));
+    }
+    if (!ownsDocument(source)) return { ok: false, error: 'stale_document' };
+    return result;
   },
   /**
    * A revival page has positively identified the exact target chat but it is not submit-ready
@@ -6161,7 +6230,7 @@ chrome.tabs.onUpdated.addListener((id, changeInfo, tab) => {
  * receive both its static manifest injection and this recovery injection.
  */
 const CHATGPT_TAB_URLS = ['https://chatgpt.com/*', 'https://chat.openai.com/*'];
-const PAGE_RECORDER_VERSION = 22;
+const PAGE_RECORDER_VERSION = 23;
 
 let deferredRecoveryWork = null;
 
@@ -6243,6 +6312,16 @@ function successorChatBase(offered, source) {
 }
 
 async function placeSuccessorChat(raw, tabId) {
+  const id = commandMarkerId(raw?.id);
+  if (!id) return;
+  if (commandPlacements.has(id)) return commandPlacements.get(id);
+  const placement = Promise.resolve().then(() => placeSuccessorChatOnce(raw, tabId));
+  commandPlacements.set(id, placement);
+  try { return await placement; }
+  finally { if (commandPlacements.get(id) === placement) commandPlacements.delete(id); }
+}
+
+async function placeSuccessorChatOnce(raw, tabId) {
   const id = commandMarkerId(raw && raw.id);
   const placementError = error => error && typeof error.message === 'string' && error.message
     ? error.message
@@ -6262,16 +6341,17 @@ async function placeSuccessorChat(raw, tabId) {
     const effort = commandReasoningEffort(raw.reasoningEffort);
     const query = [marker];
     query.push(...openingModelParams(model, effort));
+    const url = `https://chatgpt.com/?${query.join('&')}#${marker}`;
     let created;
     try {
       const workerWindow = raw.workerWindow === true && geckoOpeningSupported();
-      created = await createChatTab(`https://chatgpt.com/?${query.join('&')}#${marker}`, true, workerWindow, workerWindow);
+      created = await createChatTab(url, true, workerWindow, workerWindow);
     } catch (error) {
       await failPlacement(`successor_tab_create_failed: ${placementError(error)}`);
       return;
     }
     // The tab exists and loads its marker: its page redeems the command, or the deadline reports it.
-    await protectCreatedTab(created, id);
+    await protectCreatedTab(created, id, url);
     return;
   }
   if (!id) return;
@@ -6310,15 +6390,16 @@ async function placeSuccessorChat(raw, tabId) {
       const reasoningEffort = commandReasoningEffort(raw && raw.reasoningEffort);
       const query = [marker];
       query.push(...openingModelParams(model, reasoningEffort));
+      const url = `${base}?${query.join('&')}#${marker}`;
       let created;
       try {
-        created = await createChatTab(`${base}?${query.join('&')}#${marker}`, false, raw.active !== false);
+        created = await createChatTab(url, false, raw.active !== false);
       } catch (error) {
         await failPlacement(`successor_tab_create_failed: ${placementError(error)}`);
         return;
       }
       try {
-        await protectCreatedTab(created, id);
+        await protectCreatedTab(created, id, url);
       } catch {
         // The tab exists and loads its marker: its page redeems the command, or the deadline reports it.
       }
@@ -6353,7 +6434,11 @@ async function placeSuccessorChat(raw, tabId) {
   if (typeof home.index === 'number') create.index = home.index + 1;
   let created;
   try {
-    created = await chrome.tabs.create(create);
+    created = await inBackgroundWindow(async () => {
+      const lease = await geckoOpeningLease().catch(() => null);
+      if (lease?.windowId === create.windowId) create.active = false;
+      return chrome.tabs.create(create);
+    });
   } catch (error) {
     await failPlacement(`successor_tab_create_failed: ${placementError(error)}`);
     return;
@@ -6363,7 +6448,7 @@ async function placeSuccessorChat(raw, tabId) {
     await chrome.tabs.group({ groupId: home.groupId, tabIds: [created.id] }).catch(() => undefined);
   }
   try {
-    await protectCreatedTab(created, id);
+    await protectCreatedTab(created, id, create.url);
   } catch {
     // The tab exists and loads its marker: its page redeems the command, or the deadline reports it.
   }

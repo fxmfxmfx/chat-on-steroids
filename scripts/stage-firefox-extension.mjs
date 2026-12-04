@@ -1,7 +1,7 @@
-import { cp, copyFile, lstat, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { extensionStamp, STAMP_FILE } from './write-extension-stamp.mjs';
+import { extensionFiles, extensionStamp, STAMP_FILE } from './write-extension-stamp.mjs';
 import { FIREFOX_ADDON_ID, FIREFOX_UPDATE_URL } from './firefox-update-manifest.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -69,22 +69,39 @@ async function safeOutput(output) {
   return resolved;
 }
 
-export async function stageFirefoxExtension(output = defaultOutput, build = process.env.FIREFOX_BUILD ?? '') {
+export async function stageFirefoxExtension(output = defaultOutput, build = process.env.FIREFOX_BUILD ?? '', installedExtension) {
   const target = await safeOutput(output);
-  const sourceManifest = JSON.parse(await readFile(path.join(extensionRoot, 'manifest.json'), 'utf8'));
+  const source = installedExtension ? await realpath(installedExtension) : extensionRoot;
+  if ([path.relative(source, target), path.relative(target, source)].some(relative =>
+    !relative || (relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative)))) {
+    throw new Error('Firefox staging source and output must not overlap');
+  }
+  const sourceManifest = JSON.parse(await readFile(path.join(source, 'manifest.json'), 'utf8'));
+  const manifest = firefoxManifest(sourceManifest, build);
+  const stamp = extensionStamp(source);
+  if (installedExtension && (await readFile(path.join(source, STAMP_FILE), 'utf8')).trim() !== stamp) {
+    throw new Error('Installed extension bytes do not match its build stamp');
+  }
 
   await mkdir(releaseRoot, { recursive: true });
   await rm(target, { recursive: true, force: true });
-  await cp(extensionRoot, target, { recursive: true, force: true });
+  await mkdir(target, { recursive: true });
+  // Create writable directories even when the source comes from the immutable Guix store.
+  for (const name of extensionFiles(source)) {
+    if (name === 'manifest.json') continue;
+    const destination = path.join(target, name);
+    await mkdir(path.dirname(destination), { recursive: true });
+    await copyFile(path.join(source, name), destination);
+  }
   // The canonical Chromium manifest is part of the shared build identity. The
   // Gecko manifest and added LICENSE are packaging differences, not another runtime.
-  await writeFile(path.join(target, STAMP_FILE), `${extensionStamp(extensionRoot)}\n`, 'utf8');
-  await writeFile(path.join(target, 'manifest.json'), `${JSON.stringify(firefoxManifest(sourceManifest, build), null, 2)}\n`, 'utf8');
+  await writeFile(path.join(target, STAMP_FILE), `${stamp}\n`, 'utf8');
+  await writeFile(path.join(target, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
   await copyFile(path.join(root, 'LICENSE'), path.join(target, 'LICENSE'));
   return target;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const target = await stageFirefoxExtension(process.argv[2] ?? defaultOutput);
+  const target = await stageFirefoxExtension(process.argv[2], undefined, process.argv[3]);
   process.stdout.write(`${target}\n`);
 }
